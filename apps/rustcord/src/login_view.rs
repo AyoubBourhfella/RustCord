@@ -24,7 +24,7 @@ pub struct LoginView {
 
 fn https_host(value: &str) -> Option<String> {
     let url = url::Url::parse(value).ok()?;
-    (url.scheme() == "https" && url.username().is_empty() && url.password().is_none())
+    (url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none())
         .then(|| url.host_str().map(str::to_ascii_lowercase))
         .flatten()
 }
@@ -107,11 +107,13 @@ impl LoginView {
                     return;
                 }
                 let body = request.body();
+                let clean = |m: &str| m.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
                 if let Some(message) = body.strip_prefix(&diag_prefix) {
-                    log::info!("login page: {message}");
+                    log::info!("login page: {}", clean(message));
                 } else if let Some(message) = body.strip_prefix(&note_prefix) {
+                    let message = clean(message);
                     log::warn!("login page: {message}");
-                    let _ = send_note.try_send(message.to_string());
+                    let _ = send_note.try_send(message);
                     ipc_ctx.request_repaint();
                 } else if let Some(token) = body.strip_prefix(&capability) {
                     let _ = send.try_send(token.to_string());

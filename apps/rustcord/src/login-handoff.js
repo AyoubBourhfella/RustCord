@@ -53,9 +53,14 @@
     } catch {}
   }, 0);
 
+  // Bind IPC postMessage early so page scripts cannot hook or intercept it later.
+  const postIpc = window.ipc && typeof window.ipc.postMessage === "function"
+    ? window.ipc.postMessage.bind(window.ipc)
+    : () => {};
+
   // Status lines for RustCord: `diag` goes to its log, `note` is also shown
   // above the page. Never credential data.
-  const post = kind => message => { try { window.ipc.postMessage(kind + capability + String(message).slice(0, 300)); } catch {} };
+  const post = kind => message => { try { postIpc(kind + capability + String(message).slice(0, 300)); } catch {} };
   const diag = post("diag:");
   const note = post("note:");
 
@@ -64,7 +69,9 @@
     if (delivered || suspended || typeof value !== "string" || value.length < 16 || value.length > 2048 || /\s/.test(value)) return;
     delivered = true;
     diag("signed in (" + how + ")");
-    window.ipc.postMessage(capability + value);
+    postIpc(capability + value);
+    // Clear storage immediately so no token lingers in the shared WebContext.
+    try { localStorage.clear(); } catch {}
   };
   // Look at a login response: token → done; otherwise say what Discord wants.
   const inspectAuth = (status, text) => {

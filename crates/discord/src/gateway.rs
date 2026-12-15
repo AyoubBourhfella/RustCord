@@ -72,10 +72,31 @@ enum SessionEnd {
 }
 
 /// Is this an address the login token may be sent to (RESUME carries it)?
-/// Only Discord's own gateways, over TLS: `wss://` on discord.gg.
+/// Only Discord's own gateways, over TLS: `wss://` on discord.gg, with no
+/// userinfo (`@`), backslashes, whitespace, or non-443 port.
 fn is_discord_gateway(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("wss://") else { return false };
-    let host = rest.split(['/', '?', ':']).next().unwrap_or_default().to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p != "443" {
+            return false;
+        }
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+        return false;
+    }
     host == "discord.gg" || host.ends_with(".discord.gg")
 }
 
@@ -111,11 +132,12 @@ impl SessionState {
             log::warn!("gateway: not sending op {op}: {} bytes is over Discord's {MAX_PAYLOAD}-byte limit", text.len());
             return None;
         }
-        if self.recent.len() >= 6 {
-            self.recent.pop_front();
+        if op != 2 && op != 6 {
+            if self.recent.len() >= 6 {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((op, text.len(), String::new()));
         }
-        let preview: String = text.chars().take(240).collect();
-        self.recent.push_back((op, text.len(), preview));
         Some(text)
     }
 
@@ -262,17 +284,28 @@ fn jitter(max_ms: u64) -> u64 {
 /// Each zlib-stream message ends with an empty sync flush.
 const ZLIB_SUFFIX: [u8; 4] = [0, 0, 0xff, 0xff];
 
+/// Maximum compressed / decompressed gateway message sizes to prevent zlib bombs.
+const MAX_ZBUF_BYTES: usize = 64 << 20;
+const MAX_INFLATED_BYTES: usize = 128 << 20;
+
 /// Inflate one complete zlib-stream message (the context carries over).
 fn inflate(z: &mut flate2::Decompress, input: &[u8]) -> Option<String> {
-    let mut out: Vec<u8> = Vec::with_capacity(input.len() * 8);
+    let mut out: Vec<u8> = Vec::with_capacity(input.len().saturating_mul(4).min(1024 * 1024));
     let mut pos = 0;
     loop {
+        if out.len() >= MAX_INFLATED_BYTES {
+            return None;
+        }
         if out.len() == out.capacity() {
-            out.reserve(out.capacity().max(64 * 1024));
+            let grow = out.capacity().max(64 * 1024).min(MAX_INFLATED_BYTES - out.len());
+            out.reserve(grow);
         }
         let before = z.total_in();
         let status = z.decompress_vec(&input[pos..], &mut out, flate2::FlushDecompress::Sync).ok()?;
         pos += (z.total_in() - before) as usize;
+        if out.len() > MAX_INFLATED_BYTES {
+            return None;
+        }
         if status == flate2::Status::StreamEnd || (pos >= input.len() && out.len() < out.capacity()) {
             break;
         }
@@ -286,6 +319,10 @@ fn message_text(msg: WsMessage, z: &mut flate2::Decompress, buf: &mut Vec<u8>) -
     match msg {
         WsMessage::Text(t) => Ok(Some(t)),
         WsMessage::Binary(b) => {
+            if buf.len().saturating_add(b.len()) > MAX_ZBUF_BYTES {
+                buf.clear();
+                return Err("compressed gateway message exceeded size limit".to_string());
+            }
             buf.extend_from_slice(&b);
             if !buf.ends_with(&ZLIB_SUFFIX) {
                 return Ok(None);
@@ -612,13 +649,11 @@ where
                     // Discord's reason says which check failed (as for 4004).
                     log::info!("gateway: Discord closed the connection: {code} {reason}");
                     if code == 4002 {
-                        // Discord couldn't take something RustCord sent: say what.
+                        // Discord couldn't take something RustCord sent: say what
+                        // (opcode and length only — payload contents stay out of logs).
                         log::warn!("gateway: last payloads sent before the 4002:");
-                        // (The payloads themselves stay out of the log file:
-                        // they can hold a custom status or a search.)
-                        for (op, len, preview) in &st.recent {
+                        for (op, len, _) in &st.recent {
                             log::warn!("  op {op}, {len} bytes");
-                            log::debug!("    {preview}");
                         }
                     }
                     st.recent.clear();
@@ -733,11 +768,16 @@ mod tests {
     #[test]
     fn resume_only_goes_to_discords_gateways() {
         assert!(is_discord_gateway("wss://gateway-us-east1-b.discord.gg"));
+        assert!(is_discord_gateway("wss://gateway.discord.gg:443/?encoding=json&v=9"));
         assert!(is_discord_gateway("wss://gateway.discord.gg/?encoding=json&v=9"));
         assert!(!is_discord_gateway("ws://gateway.discord.gg"));
         assert!(!is_discord_gateway("wss://discord.gg.evil.example"));
         assert!(!is_discord_gateway("wss://evil.example/discord.gg"));
         assert!(!is_discord_gateway("wss://notdiscord.gg"));
+        assert!(!is_discord_gateway("wss://gateway.discord.gg:443@attacker.example/"));
+        assert!(!is_discord_gateway("wss://gateway.discord.gg@attacker.example/"));
+        assert!(!is_discord_gateway("wss://gateway.discord.gg:8443/"));
+        assert!(!is_discord_gateway("wss://gateway.discord.gg\\@attacker.example/"));
     }
 
     #[test]

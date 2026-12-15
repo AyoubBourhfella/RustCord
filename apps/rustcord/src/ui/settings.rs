@@ -462,6 +462,94 @@ fn keycap(ui: &mut Ui, t: &Theme, key: &str) {
     ui.painter().galley(rect.center() - g.size() / 2.0 - vec2(0.0, 1.0), g, t.header_primary);
 }
 
+/// Interactive 1-to-3 key global combo row (supports modifiers + key/mouse combos).
+fn combo_keybind_row(ui: &mut Ui, t: &Theme, id: &str, label: &str, combo: &mut Vec<u32>) -> bool {
+    let rec_id = egui::Id::new(("kb_rec", id));
+    let peak_id = egui::Id::new(("kb_peak", id));
+    let mut recording = ui.data(|d| d.get_temp::<bool>(rec_id).unwrap_or(false));
+    let mut peak = ui.data(|d| d.get_temp::<Vec<u32>>(peak_id).unwrap_or_default());
+    let mut changed = false;
+    let mut clear_clicked = false;
+    let preview: Vec<u32> = if recording { peak.clone() } else { combo.clone() };
+
+    ui.horizontal(|ui| {
+        ui.set_height(40.0);
+        ui.label(RichText::new(label).font(crate::style::medium(15.5)).color(t.header_primary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let b = if recording {
+                primary_button(ui, t, "Recording…")
+            } else {
+                secondary_button(ui, t, if preview.is_empty() { "Record" } else { "Edit" })
+            };
+            if b.clicked() {
+                recording = !recording;
+                peak.clear();
+                crate::hotkey::set_recording(recording);
+            }
+            if !preview.is_empty() && !recording {
+                ui.add_space(4.0);
+                if secondary_button(ui, t, "Clear").clicked() {
+                    clear_clicked = true;
+                }
+            }
+            ui.add_space(8.0);
+            if preview.is_empty() {
+                let txt = if recording { "Hold 1–3 keys (Esc to cancel)…" } else { "Unbound" };
+                ui.label(RichText::new(txt).size(13.5).color(t.text_muted));
+            } else {
+                for (idx, &vk) in preview.iter().rev().enumerate() {
+                    if idx > 0 {
+                        ui.label(RichText::new("+").size(13.0).color(t.text_muted));
+                    }
+                    keycap(ui, t, &crate::hotkey::name(vk).to_uppercase());
+                }
+            }
+        });
+    });
+    if clear_clicked {
+        combo.clear();
+        changed = true;
+    }
+
+    if recording {
+        crate::hotkey::set_recording(true);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(25));
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            recording = false;
+            peak.clear();
+            crate::hotkey::set_recording(false);
+        } else {
+            let held = crate::hotkey::currently_pressed_keys();
+            if !held.is_empty() {
+                let mut merged = peak.clone();
+                for k in held {
+                    if !merged.contains(&k) {
+                        merged.push(k);
+                    }
+                }
+                peak = crate::hotkey::normalize_combo(&merged);
+                if peak.len() >= 3 {
+                    *combo = std::mem::take(&mut peak);
+                    changed = true;
+                    recording = false;
+                    crate::hotkey::set_recording(false);
+                }
+            } else if !peak.is_empty() {
+                *combo = std::mem::take(&mut peak);
+                changed = true;
+                recording = false;
+                crate::hotkey::set_recording(false);
+            }
+        }
+    }
+
+    ui.data_mut(|d| {
+        d.insert_temp(rec_id, recording);
+        d.insert_temp(peak_id, peak);
+    });
+    changed
+}
+
 /// Discord's button looks (its --control-* tokens).
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ButtonKind {
@@ -548,7 +636,8 @@ const fn page(tab: SettingsTab, label: &'static str, icon: &'static str, subs: &
 /// The sidebar, as Discord's (2026): group, pages, each page's sections.
 /// System's sections. Discord's General (what the title bar's X does) is on
 /// Linux only for now (see `RustCord::tray_available`).
-const SYSTEM_SECTIONS: &[&str] = if cfg!(target_os = "linux") { &["General", "Custom Keybinds", "Default Keybinds"] } else { &["Custom Keybinds", "Default Keybinds"] };
+const SYSTEM_SECTIONS: &[&str] =
+    if cfg!(any(windows, target_os = "linux")) { &["General", "Custom Keybinds", "Default Keybinds"] } else { &["Custom Keybinds", "Default Keybinds"] };
 
 const NAV: &[(&str, &[Page])] = &[
     (
@@ -2746,12 +2835,17 @@ impl RustCord {
     }
 
     fn system_tab(&mut self, ui: &mut Ui, t: &Theme) {
-        // Discord's General: what the title bar's X does (Linux only for now).
-        let general = usize::from(cfg!(target_os = "linux"));
+        let general = usize::from(cfg!(any(windows, target_os = "linux")));
         if general == 1 {
             section(ui, t, 0, "General");
             if self.tray_available() {
-                if let Some(v) = toggle_row(ui, t, "Minimize RustCord to System Tray", "Clicking X minimizes RustCord instead of closing it completely.", self.prefs.close_to_tray) {
+                if let Some(v) = toggle_row(
+                    ui,
+                    t,
+                    "Minimize RustCord to System Tray",
+                    "Closing the window (X) hides RustCord to the dock / system tray instead of exiting. Right-click the tray icon and choose Quit to fully exit.",
+                    self.prefs.close_to_tray,
+                ) {
                     self.prefs.close_to_tray = v;
                     self.save_prefs();
                 }
@@ -2759,15 +2853,95 @@ impl RustCord {
                 note(ui, t, "Clicking X closes RustCord: this desktop doesn't show notification-area icons.");
             }
         }
-        section(ui, t, general, "Custom Keybinds");
-        note(ui, t, "Keybinds are custom keyboard shortcuts that let you perform specific actions without needing to click through menus. The Push to Talk shortcut works in any app.");
+        section(ui, t, general, "Performance Mode");
+        note(ui, t, "Choose how RustCord balances visual effects and CPU, GPU, and RAM usage.");
+        let perf_mode = self.prefs.performance_mode.min(2);
+        let perf_choices = [
+            (0u8, "Normal", "Full visual experience with smooth animations, GIFs, Nitro gradients, and standard cache sizes."),
+            (1u8, "Eco", "Reduces CPU, GPU, and RAM usage: disables popout animations and typing-dot loops, lowers GIF framerate and hover repaints, and halves cache budgets."),
+            (2u8, "Ultra", "Maximum resource saving: pauses all animations, uses flat surfaces instead of gradients, minimal cache budgets, and aggressive memory trimming."),
+        ];
+        let mut picked_perf = None;
+        for (mode, title, desc) in perf_choices {
+            if radio_row(ui, t, title, desc, perf_mode == mode) && perf_mode != mode {
+                picked_perf = Some(mode);
+            }
+        }
+        if let Some(mode) = picked_perf {
+            self.prefs.performance_mode = mode;
+            self.save_prefs();
+            if mode >= 1 {
+                crate::net_images::trim_now(ui.ctx());
+                self.store.trim_idle_channels(self.current_channel, if mode >= 2 { 3 } else { 5 });
+                crate::diagnostics::release_unused_memory();
+                crate::diagnostics::trim_working_set();
+            }
+        }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Log Resource Usage",
+            "Records RustCord's CPU %, RAM, FPS, GPU renderer, threads, and top repaint causes every 5 seconds to resource-usage.log so high CPU/RAM usage can be diagnosed.",
+            self.prefs.resource_logging,
+        ) {
+            self.prefs.resource_logging = v;
+            self.save_prefs();
+        }
+        if button_row(
+            ui,
+            t,
+            "Resource Usage Log",
+            "Saved in your RustCord config folder as resource-usage.log.",
+            "Open Log Folder",
+            ButtonKind::Secondary,
+        ) {
+            if let Some(dir) = crate::diagnostics::resource_log::log_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+                let _ = std::fs::create_dir_all(&dir);
+                #[cfg(windows)]
+                {
+                    let sysroot = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+                    let _ = std::process::Command::new(sysroot.join("explorer.exe")).arg(&dir).spawn();
+                }
+                #[cfg(target_os = "linux")]
+                crate::linux::open_folder(&dir);
+                #[cfg(target_os = "macos")]
+                let _ = std::process::Command::new("open").arg(&dir).spawn();
+            }
+        }
+
+        section(ui, t, general + 1, "Custom Keybinds");
+        note(ui, t, "Global keybinds work everywhere — even when RustCord is minimized, in the tray, or behind a fullscreen game. Hold 1 to 3 keys (e.g. Ctrl+Shift+M) while recording.");
         if let Some(v) = toggle_row(ui, t, "Push to Talk", "Send your microphone only while the shortcut is held (Voice & Video → Input Mode).", self.voice_ui.prefs.push_to_talk) {
             self.voice_ui.prefs.push_to_talk = v;
             self.voice_ui.changed();
+            self.sync_global_hotkeys();
         }
         self.ptt_shortcut_row(ui, t);
 
-        section(ui, t, general + 1, "Default Keybinds");
+        let mut changed = false;
+        let rows: [(&str, &str, fn(&mut crate::features::CustomKeybinds) -> &mut Vec<u32>); 8] = [
+            ("kb_mute", "Toggle Mute (Global)", |k| &mut k.toggle_mute),
+            ("kb_deaf", "Toggle Deafen (Global)", |k| &mut k.toggle_deafen),
+            ("kb_ov_lock", "Overlay: Lock / Unlock Drag", |k| &mut k.overlay_lock),
+            ("kb_ov_tog", "Overlay: Show / Hide HUD", |k| &mut k.overlay_toggle),
+            ("kb_m_play", "Music: Play / Pause", |k| &mut k.music_play_pause),
+            ("kb_m_next", "Music: Next Track", |k| &mut k.music_next),
+            ("kb_m_prev", "Music: Previous Track", |k| &mut k.music_prev),
+            ("kb_sb_stop", "Stop Soundboard Audio", |k| &mut k.stop_soundboard),
+        ];
+        for (id, label, field) in rows {
+            let mut cur = field(&mut self.prefs.keybinds).clone();
+            if combo_keybind_row(ui, t, id, label, &mut cur) {
+                *field(&mut self.prefs.keybinds) = cur;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_prefs();
+            self.sync_global_hotkeys();
+        }
+
+        section(ui, t, general + 2, "Default Keybinds");
         use super::shortcuts::{groups, hint, key_text, COMBOS_TOGGLE, MAC};
         note(ui, t, &format!("RustCord's built-in keyboard shortcuts. {} shows them anywhere.", hint(COMBOS_TOGGLE, MAC)));
         for (name, list) in groups(MAC) {
@@ -3080,26 +3254,133 @@ impl RustCord {
     /// preview before turning it on.
     fn camera_settings(&mut self, ui: &mut Ui, t: &Theme) {
         let ctx = ui.ctx().clone();
-        let devices = self.camera_devices(&ctx);
-        let listing = self.camera_listing();
+        let mut devices = vec![voice::CameraDevice {
+            id: crate::camera::VIRTUAL_CAMERA_ID.to_string(),
+            name: "Reactive Image Camera (2-Image PNGTuber)".to_string(),
+        }];
+        devices.extend(self.camera_devices(&ctx));
         let chosen = self.voice_ui.prefs.camera_device.clone();
-        let current = chosen.as_ref().and_then(|id| devices.iter().position(|d| &d.id == id)).unwrap_or(0);
-        let mut names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
-        if names.is_empty() {
-            names.push(if listing { "Looking for cameras…".to_string() } else { "No camera found".to_string() });
-        }
+        let current = chosen
+            .as_ref()
+            .and_then(|id| devices.iter().position(|d| &d.id == id))
+            .unwrap_or(if devices.len() > 1 { 1 } else { 0 });
+        let names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
         let options: Vec<&str> = names.iter().map(String::as_str).collect();
-        if let Some(i) = choice_row(ui, t, "camera_device", "Camera", "The camera RustCord turns on in a call (the camera button in the call's controls).", &options, current) {
+        if let Some(i) = choice_row(ui, t, "camera_device", "Camera", "The camera RustCord turns on in a call (choose a real webcam or the built-in 2-image PNGTuber camera).", &options, current) {
             if let Some(d) = devices.get(i) {
                 self.voice_ui.prefs.camera_device = Some(d.id.clone());
                 self.voice_ui.prefs.camera_device_name = Some(d.name.clone());
                 self.voice_ui.changed();
+                if d.id == crate::camera::VIRTUAL_CAMERA_ID {
+                    self.sync_reactive_camera_speaking();
+                }
                 // The test follows the choice.
                 if self.camera.testing() {
                     self.stop_camera_test();
                     self.start_camera_test();
                 }
             }
+        }
+
+        let is_virtual = devices.get(current).is_some_and(|d| d.id == crate::camera::VIRTUAL_CAMERA_ID);
+        if is_virtual {
+            let (idle_path, talking_path) = self.resolved_virtual_cam_paths();
+            let file_label = |p: &Option<std::path::PathBuf>| -> String {
+                p.as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Not set")
+                    .to_string()
+            };
+            Frame::none().fill(t.bg_secondary).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+                ui.label(RichText::new("Reactive Image Camera (PNGTuber)").font(crate::style::medium(15.0)).color(t.header_primary));
+                ui.label(RichText::new("Shows Idle at rest and loops Idle <-> Talking whenever the selected Trigger User ID is speaking.").size(12.5).color(t.text_muted));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Idle Image: {}", file_label(&idle_path))).size(13.5).color(t.text_normal));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, t, "Pick Idle Image…").clicked() {
+                            self.import_virtual_cam_image(false);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Talking Image: {}", file_label(&talking_path))).size(13.5).color(t.text_normal));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, t, "Pick Talking Image…").clicked() {
+                            self.import_virtual_cam_image(true);
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Trigger User ID:").size(13.5).color(t.text_normal));
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut self.voice_ui.prefs.virtual_cam_user_id)
+                            .hint_text("Empty = Me, or paste Discord User ID")
+                            .desired_width(220.0),
+                    );
+                    if resp.changed() {
+                        self.voice_ui.changed();
+                    }
+                    if secondary_button(ui, t, "Use Me").clicked() {
+                        self.voice_ui.prefs.virtual_cam_user_id.clear();
+                        self.voice_ui.changed();
+                    }
+                });
+                if let Some(ch) = self.voice.as_ref().map(|v| v.channel) {
+                    let me_id = self.store.me_id();
+                    let gid = self.voice.as_ref().and_then(|v| v.guild);
+                    let mut members: Vec<(String, String)> = vec![(String::new(), "Myself (You)".to_string())];
+                    if let Some(uids) = self.store.voice.get(&ch) {
+                        for &uid in uids {
+                            if Some(uid) == me_id {
+                                continue;
+                            }
+                            let name = self
+                                .store
+                                .nick_in(gid, Some(ch), uid)
+                                .or_else(|| self.store.users.get(&uid).map(|u| u.display_name().to_string()))
+                                .unwrap_or_else(|| format!("User {}", uid.0));
+                            members.push((uid.to_string(), format!("{name} ({})", uid.0)));
+                        }
+                    }
+                    if members.len() > 1 {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Pick from Current Call:").size(13.0).color(t.text_muted));
+                            let cur_label = members
+                                .iter()
+                                .find(|(id, _)| id == self.voice_ui.prefs.virtual_cam_user_id.trim())
+                                .map(|(_, l)| l.as_str())
+                                .unwrap_or("Custom User ID");
+                            ComboBox::from_id_salt("vcam_call_user").selected_text(cur_label).show_ui(ui, |ui| {
+                                for (id, label) in members {
+                                    if ui.selectable_label(self.voice_ui.prefs.virtual_cam_user_id.trim() == id, label).clicked() {
+                                        self.voice_ui.prefs.virtual_cam_user_id = id;
+                                        self.voice_ui.changed();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Talking Loop Speed:").size(13.5).color(t.text_normal));
+                    let mut ms = self.voice_ui.prefs.virtual_cam_interval_ms.clamp(60, 400);
+                    let sl = ui.add(egui::Slider::new(&mut ms, 60..=400).suffix(" ms"));
+                    if sl.changed() {
+                        self.voice_ui.prefs.virtual_cam_interval_ms = ms;
+                        self.sync_reactive_camera_speaking();
+                    }
+                    if sl.drag_stopped() || sl.lost_focus() {
+                        self.voice_ui.changed();
+                    }
+                });
+            });
+            ui.add_space(10.0);
         }
 
         // The test picture (your camera in the call, while that is on).
@@ -3137,8 +3418,22 @@ impl RustCord {
             } else if primary_button(ui, t, "Test Video").clicked() {
                 self.start_camera_test();
             }
+            if is_virtual && (in_call || self.camera.testing()) {
+                ui.add_space(8.0);
+                let sim_on = self.camera.reactive_test_talk;
+                let clicked = if sim_on {
+                    primary_button(ui, t, "Simulating Talking…").clicked()
+                } else {
+                    secondary_button(ui, t, "Simulate Talking").clicked()
+                };
+                if clicked {
+                    self.camera.reactive_test_talk = !sim_on;
+                    self.sync_reactive_camera_speaking();
+                }
+            }
             ui.add_space(8.0);
-            if secondary_button(ui, t, "Refresh Cameras").clicked() {
+            let refresh_lbl = if self.camera_listing() { "Scanning Cameras…" } else { "Refresh Cameras" };
+            if secondary_button(ui, t, refresh_lbl).clicked() {
                 self.refresh_camera_devices(&ctx);
             }
         });
@@ -3150,42 +3445,26 @@ impl RustCord {
         note(ui, t, "Your camera is sent end-to-end encrypted, like your voice.");
     }
 
-    /// The Push-to-Talk shortcut: its key, and a button that records the
-    /// next key (or extra mouse button) you press, wherever the pointer is.
+    /// The Push-to-Talk shortcut (supports 1 to 3 keys held simultaneously).
     fn ptt_shortcut_row(&mut self, ui: &mut Ui, t: &Theme) {
-        let rec_id = egui::Id::new("settings_ptt_recording");
-        let recording = ui.data(|d| d.get_temp::<bool>(rec_id).unwrap_or(false));
-        let key = self.voice_ui.prefs.ptt_key;
-        ui.horizontal(|ui| {
-            ui.set_height(40.0);
-            ui.label(RichText::new("Shortcut").font(crate::style::medium(16.0)).color(t.header_primary));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let b = if recording { primary_button(ui, t, "Press a key…") } else { secondary_button(ui, t, if key == 0 { "Record Keybind" } else { "Edit Keybind" }) };
-                if b.clicked() {
-                    ui.data_mut(|d| d.insert_temp(rec_id, !recording));
-                }
-                ui.add_space(8.0);
-                if key != 0 {
-                    keycap(ui, t, &crate::hotkey::name(key).to_uppercase());
-                } else {
-                    ui.label(RichText::new("No keybind set").size(14.0).color(t.text_muted));
-                }
-            });
-        });
-        if recording {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                ui.data_mut(|d| d.insert_temp(rec_id, false));
-            } else if let Some(vk) = crate::hotkey::any_pressed().filter(|vk| *vk != 0x1b) {
-                self.voice_ui.prefs.ptt_key = vk;
-                self.voice_ui.changed();
-                ui.data_mut(|d| d.insert_temp(rec_id, false));
-            }
+        let mut cur = if !self.prefs.keybinds.ptt.is_empty() {
+            self.prefs.keybinds.ptt.clone()
+        } else if self.voice_ui.prefs.ptt_key != 0 {
+            vec![self.voice_ui.prefs.ptt_key]
+        } else {
+            Vec::new()
+        };
+        if combo_keybind_row(ui, t, "settings_ptt", "Push-to-Talk Shortcut", &mut cur) {
+            self.prefs.keybinds.ptt = cur.clone();
+            self.voice_ui.prefs.ptt_key = cur.first().copied().unwrap_or(0);
+            self.voice_ui.changed();
+            self.save_prefs();
+            self.sync_global_hotkeys();
         }
-        if self.voice_ui.prefs.push_to_talk && self.voice_ui.prefs.ptt_key == 0 {
+        if self.voice_ui.prefs.push_to_talk && cur.is_empty() {
             note(ui, t, "Until a shortcut is set, RustCord keeps sending while you speak.");
         }
-        ui.add_space(8.0);
+        ui.add_space(6.0);
     }
 
     /// Voice & Video, like Discord's but only what matters: microphone and
@@ -3307,7 +3586,7 @@ impl RustCord {
         let iso = self.voice_ui.prefs.voice_isolation;
         let custom = self.voice_ui.prefs.custom_profile;
         for (on, title, desc) in [
-            (true, "Voice Isolation", "Just your voice: background noise like fans, keys and traffic is cut out"),
+            (true, "Voice Isolation", "Just your voice: hybrid WebRTC + AI suppression cuts fans, keyboard clicks and hum"),
             (false, "Studio", "Pure audio: open mic with no processing"),
         ] {
             if radio_row(ui, t, title, desc, !custom && iso == on) && (custom || iso != on) {
@@ -3332,6 +3611,33 @@ impl RustCord {
             self.voice_ui.prefs.automatic_gain_control = v;
             self.voice_ui.changed();
         }
+        }
+        if self.voice_ui.prefs.voice_isolation {
+            use crate::voice_call::NoiseSuppressionStrength;
+            ui.add_space(6.0);
+            field_label(ui, t, "Noise Suppression Strength");
+            let cur_mode = self.voice_ui.prefs.noise_suppression_mode;
+            for (mode, title, desc) in [
+                (
+                    NoiseSuppressionStrength::Balanced,
+                    "Balanced (Natural)",
+                    "WebRTC 3-band filter + 80 Hz rumble cut. Preserves pure vocal tone; best for steady fan or room hiss.",
+                ),
+                (
+                    NoiseSuppressionStrength::High,
+                    "High (AI + WebRTC — Recommended)",
+                    "Hybrid WebRTC + neural voice isolation with smooth VAD gating. Cuts fans, keyboard clicks and background noise without robotic artifacts.",
+                ),
+                (
+                    NoiseSuppressionStrength::Maximum,
+                    "Maximum (Aggressive)",
+                    "Strongest WebRTC + AI filtering and tight speech gate for loud keyboards, AC units, or noisy rooms.",
+                ),
+            ] {
+                if radio_row(ui, t, title, desc, cur_mode == mode) && cur_mode != mode {
+                    self.voice_ui.set_noise_suppression_mode(mode);
+                }
+            }
         }
         subheading(ui, t, "Input Mode");
         let ptt = self.voice_ui.prefs.push_to_talk;
@@ -3423,6 +3729,78 @@ impl RustCord {
             self.voice_ui.prefs.video_hardware_acceleration = v;
             self.voice_ui.changed();
         }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Voice & Stream Overlay",
+            "Show a compact, transparent, click-through Discord-style HUD in the corner (speakers, live viewers, CPU/RAM/ping, music, and soundboard authors).",
+            self.stream_overlay.enabled,
+        ) {
+            self.stream_overlay.enabled = v;
+            if v {
+                self.stream_overlay.dismissed_for_call = None;
+            }
+        }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Overlay: Resource Monitor (CPU / RAM / Ping)",
+            "Show live system CPU %, RAM %, RustCord memory usage, and voice ping on the overlay.",
+            self.stream_overlay.show_perf,
+        ) {
+            self.stream_overlay.show_perf = v;
+        }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Overlay: Show Playing Music",
+            "Display the currently playing track and call broadcast status on the overlay.",
+            self.stream_overlay.show_music,
+        ) {
+            self.stream_overlay.show_music = v;
+        }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Overlay: Always Show (Outside Voice Too)",
+            "Keep the overlay HUD visible for CPU/RAM/Music even when you are not in a voice channel.",
+            self.stream_overlay.always_show,
+        ) {
+            self.stream_overlay.always_show = v;
+        }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Overlay: Only Show Speaking Users",
+            "When the overlay is locked, show only people currently speaking or playing a soundboard effect.",
+            self.stream_overlay.only_speaking,
+        ) {
+            self.stream_overlay.only_speaking = v;
+        }
+        if button_row(
+            ui,
+            t,
+            "Overlay Position Lock",
+            if self.stream_overlay.locked {
+                "Overlay is locked and click-through. Unlock to drag it or toggle controls (hotkey: Shift+`)."
+            } else {
+                "Overlay is unlocked so you can drag it around. Lock to make it click-through again."
+            },
+            if self.stream_overlay.locked { "Unlock Overlay" } else { "Lock Overlay" },
+            ButtonKind::Secondary,
+        ) {
+            self.toggle_overlay_lock();
+        }
+        if button_row(
+            ui,
+            t,
+            "Personal Soundboard",
+            &format!("{} custom clip{} saved locally. Add MP3/WAV/OGG/FLAC clips or manage them anytime.", self.personal_soundboard.sounds.len(), if self.personal_soundboard.sounds.len() == 1 { "" } else { "s" }),
+            "Add Clips",
+            ButtonKind::Secondary,
+        ) {
+            self.pick_personal_sounds();
+        }
         if let Some(v) = toggle_row(ui, t, "Debug logging", "Write more detail to RustCord's log file, for tracking down a problem.", self.prefs.debug_logging) {
             self.prefs.debug_logging = v;
             self.save_prefs();
@@ -3430,7 +3808,10 @@ impl RustCord {
         if button_row(ui, t, "Log files", "This run's log, and the one before it.", "Open Folder", ButtonKind::Secondary) {
             if let Some(dir) = crate::diagnostics::log_path().and_then(|p| p.parent()) {
                 #[cfg(windows)]
-                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                {
+                    let sysroot = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+                    let _ = std::process::Command::new(sysroot.join("explorer.exe")).arg(dir).spawn();
+                }
                 #[cfg(target_os = "linux")]
                 crate::linux::open_folder(dir);
                 #[cfg(target_os = "macos")]
@@ -3551,12 +3932,18 @@ impl RustCord {
         divider(ui, t);
         subheading(ui, t, "Updates");
         let Some(updater) = &mut self.updater else {
-            note(ui, t, "This copy of RustCord wasn't installed with RustCordSetup, so it doesn't update itself. New versions are on GitHub.");
+            note(ui, t, "Automatic updates run on packaged Windows builds (installed via RustCordSetup or standalone release). New versions are on GitHub.");
             if secondary_button(ui, t, "Open Releases").clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::RELEASES_PAGE));
             }
             return;
         };
+        let mode_note = if updater.is_portable() {
+            "Mode: Portable standalone (AyoubBourhfella/RustCord on GitHub)."
+        } else {
+            "Mode: Installed via RustCordSetup (AyoubBourhfella/RustCord on GitHub)."
+        };
+        note(ui, t, mode_note);
         let desc = "New versions are downloaded in the background and installed for the next time RustCord starts. RustCord looks for them on GitHub a minute after it starts and every 6 hours.";
         if let Some(on) = toggle_row(ui, t, "Update automatically", desc, updater.enabled()) {
             updater.set_enabled(on);
@@ -3570,6 +3957,9 @@ impl RustCord {
             } else {
                 updater.check_now();
             }
+        }
+        if button_row(ui, t, "GitHub Releases", "View release notes, installers, and downloads on GitHub.", "Open Releases", ButtonKind::Secondary) {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::RELEASES_PAGE));
         }
     }
 }

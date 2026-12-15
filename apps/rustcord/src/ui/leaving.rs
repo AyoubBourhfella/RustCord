@@ -27,9 +27,13 @@ pub struct Leaving {
 }
 
 impl RustCord {
-    /// May `url` open without asking? Discord's sites and trusted ones may.
+    /// May `url` open without asking? Only HTTPS links to Discord's sites or trusted ones may.
     pub fn link_trusted(&self, url: &str) -> bool {
-        let Some(h) = host(url) else { return false };
+        let Ok(parsed) = url::Url::parse(url) else { return false };
+        if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+            return false;
+        }
+        let Some(h) = parsed.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else { return false };
         DISCORD_HOSTS.iter().any(|d| under(&h, d)) || self.prefs.trusted_domains.iter().any(|d| under(&h, d))
     }
 

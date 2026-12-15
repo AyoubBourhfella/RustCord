@@ -27,6 +27,8 @@ mod video_player;
 mod net_images;
 mod lottie;
 mod palette;
+mod personal_soundboard;
+mod personal_stickers;
 mod shortcodes;
 mod spellcheck;
 mod highlight;
@@ -35,11 +37,13 @@ mod hotkey;
 mod linux;
 mod markdown;
 mod media_copy;
+mod music;
 mod store;
 mod style;
 mod ui;
 mod updater;
 mod video;
+mod win_overlay;
 
 use eframe::egui;
 
@@ -65,6 +69,13 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    // Load system DLLs only from System32 (prevents DLL search-order hijacking
+    // from %LOCALAPPDATA%\Programs\RustCord or Downloads).
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     // Before anything (the log, the saved accounts) is written there.
     cache::make_folders_private();
     #[cfg(target_os = "linux")]

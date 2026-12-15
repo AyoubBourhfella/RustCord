@@ -22,11 +22,38 @@ const FRAME_TAG: &str = "#vframe=";
 /// Frames are scaled down to what Discord shows at most (400×300).
 const MAX_W: usize = 400;
 const MAX_H: usize = 300;
-/// Longer clips keep every n-th frame so memory stays bounded.
-const MAX_FRAMES: usize = 150;
-/// A thumbnail clip (see [`thumb_key`]) keeps at most this many: a picker
-/// plays every tile in view at once.
-const MAX_THUMB_FRAMES: usize = 75;
+fn max_frames() -> usize {
+    match crate::ui::performance_mode() {
+        0 => 150,
+        1 => 60,
+        _ => 24,
+    }
+}
+
+fn max_thumb_frames() -> usize {
+    match crate::ui::performance_mode() {
+        0 => 75,
+        1 => 30,
+        _ => 12,
+    }
+}
+
+fn tick_ms() -> u64 {
+    match crate::ui::performance_mode() {
+        0 => 33,
+        1 => 66,
+        _ => 100,
+    }
+}
+
+fn idle_ttl() -> Duration {
+    match crate::ui::performance_mode() {
+        0 => Duration::from_secs(10),
+        1 => Duration::from_secs(5),
+        _ => Duration::from_secs(2),
+    }
+}
+
 const THUMB_TAG: &str = "@thumb=";
 const EFFECT_TAG: &str = "@effect=";
 /// Largest size a profile effect layer is decoded to (Discord's are smaller).
@@ -59,12 +86,12 @@ fn decode_limits_within(key: &str, normal: (usize, usize)) -> (usize, usize, usi
     let fragment = key.rsplit('#').next().unwrap_or("");
     if let Some(w) = fragment.strip_prefix(EFFECT_TAG).and_then(|w| w.parse::<usize>().ok()) {
         // As wide as the card; the height follows the picture's shape.
-        return (w.clamp(1, EFFECT_MAX.0), EFFECT_MAX.1, MAX_FRAMES);
+        return (w.clamp(1, EFFECT_MAX.0), EFFECT_MAX.1, max_frames());
     }
     let thumb = fragment.rsplit_once(THUMB_TAG).and_then(|(_, s)| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.trim_end_matches('~').parse().ok()?)));
     match thumb {
-        Some((w, h)) => (usize::min(w, MAX_W), usize::min(h, MAX_W), MAX_THUMB_FRAMES),
-        None => (normal.0, normal.1, MAX_FRAMES),
+        Some((w, h)) => (usize::min(w, MAX_W), usize::min(h, MAX_W), max_thumb_frames()),
+        None => (normal.0, normal.1, max_frames()),
     }
 }
 
@@ -73,14 +100,6 @@ fn decode_limits_within(key: &str, normal: (usize, usize)) -> (usize, usize, usi
 pub fn known(url: &str) -> bool {
     LOADER.get().is_some_and(|l| l.clips.lock().is_ok_and(|c| c.contains_key(clip_key(url).as_ref())))
 }
-/// One shared animation clock: ~30 redraws a second at most.
-const TICK_MS: u64 = 33;
-/// A clip that hasn't played for this long (scrolled away, no longer hovered,
-/// or RustCord isn't the focused window) gives its frames back and keeps only
-/// the first, as its still. Its file is in the image cache (memory, then
-/// disk), so playing it again costs a decode, not a download.
-const IDLE: Duration = Duration::from_secs(10);
-
 /// Decode jobs: (url, file bytes).
 static JOBS: OnceLock<Mutex<Sender<(String, Arc<[u8]>)>>> = OnceLock::new();
 static CTX: OnceLock<egui::Context> = OnceLock::new();
@@ -456,10 +475,11 @@ fn frame_of(ctx: &egui::Context, url: &str, playing: bool, own_clock: Option<(u6
     // The shared clock: the next redraw this clip needs, moved onto a global
     // 33 ms grid so every animation on screen asks for the *same* moment —
     // any number of them then costs ≤ 30 redraws a second.
+    let tick_step = tick_ms();
     let due = t + clip.ends_ms[idx].saturating_sub(now);
-    let mut tick = due.div_ceil(TICK_MS) * TICK_MS;
-    if tick < t + TICK_MS / 3 {
-        tick += TICK_MS; // woke a little early: don't add an extra frame
+    let mut tick = due.div_ceil(tick_step) * tick_step;
+    if tick < t + tick_step / 3 {
+        tick += tick_step; // woke a little early: don't add an extra frame
     }
     // egui wakes one predicted frame *before* any delay it's given (to not
     // overshoot); without adding it back, 33 ms became ~17 ms (60 fps).
@@ -468,14 +488,15 @@ fn frame_of(ctx: &egui::Context, url: &str, playing: bool, own_clock: Option<(u6
     Some(format!("{url}{FRAME_TAG}{idx}"))
 }
 
-/// Release the frames of clips that haven't played for [`IDLE`] (called
+/// Release the frames of clips that haven't played for [`idle_ttl`] (called
 /// every few seconds by the texture cache's sweep).
 pub fn release_idle() {
+    let ttl = idle_ttl();
     let Some(loader) = LOADER.get() else { return };
     let Ok(mut clips) = loader.clips.lock() else { return };
     for state in clips.values_mut() {
         if let State::Ready(clip, played) = state {
-            if clip.len() > 1 && played.elapsed() >= IDLE {
+            if clip.len() > 1 && played.elapsed() >= ttl {
                 *state = State::Released(Arc::new(clip.still()), false);
             }
         }
@@ -582,12 +603,13 @@ pub fn mp4_frames(bytes: &[u8], scale: &dyn Fn(usize, usize, Vec<u8>) -> ColorIm
 
 /// Where a video comes from: bytes already in memory (short GIF clips), or
 /// an address Media Foundation reads itself — an https URL (streamed, with
-/// range requests for seeking) or a file path. A player uses the latter so
-/// the file is never held in RustCord's memory.
+/// Source for Media Foundation: bytes in memory, an `https://` address (it makes
+/// range requests for seeking), or a verified local temp file path.
 #[derive(Clone, Copy)]
 pub enum MediaSrc<'a> {
     Bytes(&'a [u8]),
     Url(&'a str),
+    LocalFile(&'a std::path::Path),
 }
 
 #[cfg(windows)]
@@ -601,7 +623,21 @@ unsafe fn open_reader(src: MediaSrc, attrs: Option<&windows::Win32::Media::Media
             let bs = MFCreateMFByteStreamOnStream(&stream).map_err(e)?;
             MFCreateSourceReaderFromByteStream(&bs, attrs).map_err(e)
         }
-        MediaSrc::Url(url) => MFCreateSourceReaderFromURL(&windows::core::HSTRING::from(url), attrs).map_err(e),
+        MediaSrc::Url(url) => {
+            // Only allow HTTPS URLs into Media Foundation (never file://, http://, or UNC/SMB paths).
+            let parsed = url::Url::parse(url).map_err(|_| "invalid video URL".to_string())?;
+            if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err("refused non-HTTPS video URL".into());
+            }
+            MFCreateSourceReaderFromURL(&windows::core::HSTRING::from(url), attrs).map_err(e)
+        }
+        MediaSrc::LocalFile(path) => {
+            let s = path.to_string_lossy();
+            if s.starts_with(r"\\") || s.starts_with("//") {
+                return Err("refused network path".into());
+            }
+            MFCreateSourceReaderFromURL(&windows::core::HSTRING::from(path.as_os_str()), attrs).map_err(e)
+        }
     }
 }
 
@@ -644,8 +680,9 @@ pub fn mp4_frames_ctl(
                 let got = reader.GetCurrentMediaType(stream_ix).map_err(e)?;
                 let size = got.GetUINT64(&MF_MT_FRAME_SIZE).map_err(e)?;
                 let (w, h) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
-                if w == 0 || h == 0 {
-                    return Err("video has no size".into());
+                // Cap decoded frame size (max 8192x8192 and <= 16M pixels = 64 MB RGBA).
+                if w == 0 || h == 0 || w > 8192 || h > 8192 || w.checked_mul(h).is_none_or(|px| px > 16_777_216) {
+                    return Err("video dimensions out of bounds".into());
                 }
                 // Negative stride: rows are stored bottom-up.
                 let stride = got.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or((w * 4) as i32);
@@ -697,7 +734,8 @@ pub fn mp4_frames_ctl(
                     Ok(b) => b,
                     Err(_) => sample.ConvertToContiguousBuffer().map_err(e)?,
                 };
-                let mut rgba = vec![0u8; aw * ah * 4];
+                let rgba_len = aw.checked_mul(ah).and_then(|n| n.checked_mul(4)).ok_or("video frame too large")?;
+                let mut rgba = vec![0u8; rgba_len];
                 // BGRX row `y` (top-down) → RustCord's RGBA row.
                 let mut put_row = |y: usize, src: &[u8]| {
                     for x in 0..aw.min(src.len() / 4) {
@@ -708,29 +746,44 @@ pub fn mp4_frames_ctl(
                         rgba[d + 3] = 255;
                     }
                 };
-                // The real row pitch comes from the 2-D buffer; padded rows are
-                // why a wrong guess shows up as diagonal stripes.
-                if let Ok(b2) = windows::core::Interface::cast::<IMF2DBuffer>(&buf) {
+                // Prefer IMF2DBuffer2::Lock2DSize so we get an authoritative byte length
+                // and validate every row slice before reading it; fall back to IMFMediaBuffer::Lock.
+                if let Ok(b2) = windows::core::Interface::cast::<IMF2DBuffer2>(&buf) {
                     let mut scan0 = std::ptr::null_mut::<u8>();
                     let mut pitch = 0i32;
-                    b2.Lock2D(&mut scan0, &mut pitch).map_err(e)?;
-                    for y in 0..ah {
-                        let row = scan0.offset((ay + y) as isize * pitch as isize).add(ax * 4);
-                        put_row(y, std::slice::from_raw_parts(row, aw * 4));
+                    let mut buf_start = std::ptr::null_mut::<u8>();
+                    let mut buf_len = 0u32;
+                    b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut buf_start, &mut buf_len).map_err(e)?;
+                    if !scan0.is_null() && !buf_start.is_null() && buf_len > 0 {
+                        let base = buf_start as usize;
+                        let end = base.saturating_add(buf_len as usize);
+                        let row_bytes = aw.saturating_mul(4);
+                        for y in 0..ah {
+                            let row_off = ((ay + y) as isize).checked_mul(pitch as isize).and_then(|o| o.checked_add((ax * 4) as isize));
+                            if let Some(off) = row_off {
+                                let addr = (scan0 as usize).wrapping_add_signed(off);
+                                if addr >= base && addr.saturating_add(row_bytes) <= end {
+                                    put_row(y, std::slice::from_raw_parts(addr as *const u8, row_bytes));
+                                }
+                            }
+                        }
                     }
                     let _ = b2.Unlock2D();
                 } else {
                     let mut ptr = std::ptr::null_mut::<u8>();
                     let mut len = 0u32;
                     buf.Lock(&mut ptr, None, Some(&mut len)).map_err(e)?;
-                    let data = std::slice::from_raw_parts(ptr, len as usize);
-                    // Pitch: the media type's stride, else from the buffer size.
-                    let row = if stride.unsigned_abs() as usize >= w * 4 { stride.unsigned_abs() as usize } else { (len as usize / h).max(w * 4) };
-                    for y in 0..ah {
-                        let sy = ay + y;
-                        let src_y = if stride < 0 { h - 1 - sy } else { sy };
-                        let start = (src_y * row + ax * 4).min(data.len());
-                        put_row(y, &data[start..(start + aw * 4).min(data.len())]);
+                    if !ptr.is_null() && len > 0 {
+                        let data = std::slice::from_raw_parts(ptr, len as usize);
+                        // Pitch: the media type's stride, else from the buffer size.
+                        let row = if stride.unsigned_abs() as usize >= w * 4 { stride.unsigned_abs() as usize } else { (len as usize / h).max(w * 4) };
+                        for y in 0..ah {
+                            let sy = ay + y;
+                            let src_y = if stride < 0 { h.saturating_sub(1 + sy) } else { sy };
+                            let start = src_y.saturating_mul(row).saturating_add(ax * 4).min(data.len());
+                            let end = start.saturating_add(aw * 4).min(data.len());
+                            put_row(y, &data[start..end]);
+                        }
                     }
                     let _ = buf.Unlock();
                 }
@@ -813,8 +866,12 @@ pub fn mp4_audio_stream(
                 let mut ptr = std::ptr::null_mut::<u8>();
                 let mut len = 0u32;
                 buf.Lock(&mut ptr, None, Some(&mut len)).map_err(e)?;
-                let data = std::slice::from_raw_parts(ptr, len as usize);
-                let pcm: Vec<f32> = data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+                let pcm: Vec<f32> = if !ptr.is_null() && len > 0 {
+                    let data = std::slice::from_raw_parts(ptr, len as usize);
+                    data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect()
+                } else {
+                    Vec::new()
+                };
                 let _ = buf.Unlock();
                 if !on_chunk(pcm) {
                     return Ok(true);
@@ -867,10 +924,23 @@ fn decode_mp4(_bytes: &[u8], _limits: (usize, usize, usize)) -> Result<Clip, Str
 }
 
 /// GIF file → frames scaled to fit `limits` (see [`decode_limits`]), with
+fn anim_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
 /// their timing.
 fn decode_gif(bytes: &[u8], (max_w, max_h, max_frames): (usize, usize, usize)) -> Result<Clip, String> {
-    use image::AnimationDecoder;
-    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    use image::{AnimationDecoder, ImageDecoder};
+    let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    decoder.set_limits(anim_limits()).map_err(|e| e.to_string())?;
+    let (dw, dh) = decoder.dimensions();
+    if dw > 4096 || dh > 4096 || (dw as u64).saturating_mul(dh as u64) > 16_777_216 {
+        return Err("GIF dimensions too large".into());
+    }
     let mut out = Collected::default();
     for f in decoder.into_frames().take(max_frames * 3) {
         let f = f.map_err(|e| e.to_string())?;
@@ -924,7 +994,7 @@ fn decode_lottie(bytes: &[u8], key: &str) -> Result<Clip, String> {
     }
     // 60 fps files are drawn at 30: every second frame.
     let step = (anim.fr / 30.0).max(1.0);
-    let count = (((anim.op - anim.ip) / step).ceil() as usize).clamp(1, MAX_FRAMES);
+    let count = (((anim.op - anim.ip) / step).ceil() as usize).clamp(1, max_frames());
     let (mut frames, mut ends_ms) = (Vec::with_capacity(count), Vec::with_capacity(count));
     for k in 0..count {
         let px = anim.render(anim.ip + k as f64 * step, size).ok_or("could not draw the sticker")?;
@@ -936,19 +1006,29 @@ fn decode_lottie(bytes: &[u8], key: &str) -> Result<Clip, String> {
 
 /// Animated PNG. A plain PNG comes out as a one-frame clip.
 fn decode_apng(bytes: &[u8], limits: (usize, usize, usize)) -> Result<Clip, String> {
-    use image::AnimationDecoder;
-    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    use image::{AnimationDecoder, ImageDecoder};
+    let mut decoder = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), anim_limits()).map_err(|e| e.to_string())?;
+    let (dw, dh) = decoder.dimensions();
+    if dw > 4096 || dh > 4096 || (dw as u64).saturating_mul(dh as u64) > 16_777_216 {
+        return Err("APNG dimensions too large".into());
+    }
     if !decoder.is_apng().map_err(|e| e.to_string())? {
         let img = crate::net_images::decode_limited(bytes).map_err(|e| e.to_string())?.to_rgba8();
         let (w, h) = (img.width() as usize, img.height() as usize);
         return Ok(Clip { frames: vec![Arc::new(scale_within(w, h, img.into_raw(), limits.0, limits.1))], packed: Vec::new(), ends_ms: vec![1000] });
     }
+    decoder.set_limits(anim_limits()).map_err(|e| e.to_string())?;
     decode_frames(decoder.apng().map_err(|e| e.to_string())?.into_frames(), limits)
 }
 
 fn decode_webp(bytes: &[u8], limits: (usize, usize, usize)) -> Result<Clip, String> {
-    use image::AnimationDecoder;
-    let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    use image::{AnimationDecoder, ImageDecoder};
+    let mut decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    decoder.set_limits(anim_limits()).map_err(|e| e.to_string())?;
+    let (dw, dh) = decoder.dimensions();
+    if dw > 4096 || dh > 4096 || (dw as u64).saturating_mul(dh as u64) > 16_777_216 {
+        return Err("WebP dimensions too large".into());
+    }
     decode_frames(decoder.into_frames(), limits)
 }
 
@@ -1049,11 +1129,11 @@ mod tests {
         let key = effect_key(url, 300.0);
         assert_eq!(key, format!("{url}#{EFFECT_TAG}320"));
         assert_eq!(effect_key(url, 290.0), key);
-        assert_eq!(decode_limits_within(&key, EFFECT_MAX), (320, EFFECT_MAX.1, MAX_FRAMES));
+        assert_eq!(decode_limits_within(&key, EFFECT_MAX), (320, EFFECT_MAX.1, max_frames()));
         assert_eq!(decode_limits_within(&effect_key(url, 4000.0), EFFECT_MAX).0, EFFECT_MAX.0);
         assert_eq!(decode_limits_within(&effect_key(url, 0.0), EFFECT_MAX).0, 64);
         // A layer without the tag (avatar decorations) keeps the usual limits.
-        assert_eq!(decode_limits_within(url, EFFECT_MAX), (EFFECT_MAX.0, EFFECT_MAX.1, MAX_FRAMES));
+        assert_eq!(decode_limits_within(url, EFFECT_MAX), (EFFECT_MAX.0, EFFECT_MAX.1, max_frames()));
         // The file is still the layer's own address, and frames find their clip.
         assert_eq!(clip_key(&key), key);
         assert_eq!(clip_source(&key), url);

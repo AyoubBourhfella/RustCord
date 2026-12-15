@@ -368,6 +368,13 @@ fn websocket_config() -> WebSocketConfig {
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_SIGNAL * 2)
 }
+/// Allocate generous UDP socket buffers for outbound/inbound video keyframe bursts.
+fn enlarge_voice_buffers(socket: &UdpSocket) {
+    let sock = socket2::SockRef::from(socket);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(1024 * 1024);
+}
+
 /// TLS with normal certificate validation against the Mozilla roots and an explicit ring
 /// provider, so the connection never depends on a process-wide rustls default (none is
 /// installed in RustCord, and two enabled providers would make the default ambiguous).
@@ -410,7 +417,7 @@ pub(crate) async fn open_socket(
 }
 /// Open the voice WebSocket, retrying with backoff: a refused, reset or timed-out attempt
 /// is often a momentary network change. `failed`/`timed_out` name the final outcome.
-async fn connect(
+pub(crate) async fn connect(
     url: &str,
     tls: &Connector,
     failed: &'static str,
@@ -535,11 +542,11 @@ pub(crate) fn acknowledges(awaiting: Option<u64>, missed: u8, nonce: Option<u64>
 /// Close codes after which the voice session survives and Discord expects a resume: 4015
 /// (voice server crashed) and every code outside the voice range (1000-3999: server
 /// restarts, drains and abnormal closures), as discord.js does.
-fn resumable_close(code: u16) -> bool {
+pub(crate) fn resumable_close(code: u16) -> bool {
     code == 4015 || code < 4000
 }
 /// Terminal voice WebSocket close codes, named for the `Disconnected` reason.
-fn close_reason(code: u16) -> &'static str {
+pub(crate) fn close_reason(code: u16) -> &'static str {
     match code {
         4014 => DISCONNECTED_BY_DISCORD,
         4001 => "Discord voice rejected an unknown opcode (4001)",
@@ -681,7 +688,9 @@ pub(crate) async fn run(
     let mut video: Option<crate::screen::Video> = None;
     let mut camera_closed = false;
     let (mut video_ssrc, mut rtx_ssrc) = (0u32, 0u32);
+    let mut video_rid = String::from("100");
     let mut video_announced = false;
+    let mut camera_frames_sent: u64 = 0;
     let mut awaiting_keyframe = true;
     let mut outgoing_keyframe = false;
     let mut outgoing = crate::video::Pacer::new();
@@ -845,6 +854,10 @@ pub(crate) async fn run(
             }, if outgoing.is_empty() => {
                 let Some(frame) = frame else {
                     // Capture ended (unplugged, or its worker failed): the tick withdraws it.
+                    log::warn!(
+                        "voice camera: worker closed ({:?})",
+                        video.as_ref().and_then(|v| v.failure.get().copied())
+                    );
                     video = None;
                     camera_closed = true;
                     continue;
@@ -864,7 +877,15 @@ pub(crate) async fn run(
                 let normalized = crate::video_sps::normalize(&frame.data)?;
                 let encrypted = dave.session.encrypt(davey::MediaType::VIDEO, davey::Codec::H264, &normalized).map_err(|_| "DAVE H264 encryption failed")?;
                 let packets = crate::video::packetize(&encrypted, &mut video_sequence, frame.timestamp, video_ssrc)?;
+                let packet_count = packets.len();
                 outgoing.queue(packets, Instant::now());
+                camera_frames_sent += 1;
+                if camera_frames_sent == 1 {
+                    log::info!(
+                        "voice camera: first keyframe queued ({} bytes, {packet_count} packets, ssrc={video_ssrc})",
+                        frame.data.len()
+                    );
+                }
                 outgoing_keyframe = frame.keyframe;
                 source.stats.frame();
             }
@@ -1012,8 +1033,10 @@ pub(crate) async fn run(
                     history.clear();
                     outgoing_keyframe = false;
                     awaiting_keyframe = true;
+                    camera_frames_sent = 0;
                     if video_announced {
                         video_announced = false;
+                        log::info!("voice camera: withdrew op 12");
                         json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":ssrc,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})).await?;
                     }
                 }
@@ -1024,7 +1047,14 @@ pub(crate) async fn run(
                     }
                     if video_secure && !video_announced {
                         invalidate_camera(source);
-                        let streams = json!([{"type":"video","rid":"100","ssrc":video_ssrc,"active":true,"quality":100,"rtx_ssrc":rtx_ssrc,"max_bitrate":source.settings.bit_rate(),"max_framerate":source.settings.fps,"max_resolution":{"type":"fixed","width":source.settings.width,"height":source.settings.height}}]);
+                        camera_frames_sent = 0;
+                        let streams = json!([{"type":"video","rid":video_rid,"ssrc":video_ssrc,"active":true,"quality":100,"rtx_ssrc":rtx_ssrc,"max_bitrate":source.settings.bit_rate(),"max_framerate":source.settings.fps,"max_resolution":{"type":"fixed","width":source.settings.width,"height":source.settings.height}}]);
+                        log::info!(
+                            "voice camera: announced op 12 (audio_ssrc={ssrc}, video_ssrc={video_ssrc}, rtx_ssrc={rtx_ssrc}, rid={video_rid:?}, {}x{}@{}fps)",
+                            source.settings.width,
+                            source.settings.height,
+                            source.settings.fps
+                        );
                         json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":rtx_ssrc,"streams":streams}})).await?;
                         awaiting_keyframe = true;
                         source.keyframe.store(true, Atomic::Release);
@@ -1249,14 +1279,41 @@ pub(crate) async fn run(
                                     return Err("Unexpected voice transport replacement; rejoin the call");
                                 }
                                 ssrc = u32::try_from(number(data, "ssrc")?).map_err(|_| "Invalid voice SSRC")?;
-                                // The camera's SSRCs, when Discord assigned them (without: no camera).
-                                if let Some(stream) = data["streams"].as_array().and_then(|list| list.first()) {
-                                    let value = |key: &str| stream[key].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-                                    (video_ssrc, rtx_ssrc) = (value("ssrc"), value("rtx_ssrc"));
-                                    if video_ssrc == ssrc || (rtx_ssrc != 0 && (rtx_ssrc == video_ssrc || rtx_ssrc == ssrc)) {
-                                        (video_ssrc, rtx_ssrc) = (0, 0);
+                                let mut from_ready = false;
+                                if let Some(streams) = data["streams"].as_array() {
+                                    for stream in streams {
+                                        let is_video = stream.get("type").is_none() || stream["type"].as_str() == Some("video");
+                                        if !is_video {
+                                            continue;
+                                        }
+                                        let value = |key: &str| stream[key].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+                                        let cand_v = value("ssrc");
+                                        let cand_r = value("rtx_ssrc");
+                                        if cand_v != 0 && cand_v != ssrc && (cand_r == 0 || (cand_r != cand_v && cand_r != ssrc)) {
+                                            video_ssrc = cand_v;
+                                            rtx_ssrc = cand_r;
+                                            if let Some(rid) = stream["rid"].as_str().filter(|r| !r.is_empty()) {
+                                                video_rid = rid.to_string();
+                                            }
+                                            from_ready = true;
+                                            break;
+                                        }
                                     }
                                 }
+                                if video_ssrc == 0 {
+                                    let next_ssrc = |base: u32| {
+                                        let n = base.wrapping_add(1);
+                                        if n == 0 { 1 } else { n }
+                                    };
+                                    video_ssrc = next_ssrc(ssrc);
+                                    rtx_ssrc = next_ssrc(video_ssrc);
+                                    if rtx_ssrc == ssrc {
+                                        rtx_ssrc = next_ssrc(rtx_ssrc);
+                                    }
+                                }
+                                log::info!(
+                                    "voice ready: audio_ssrc={ssrc} video_ssrc={video_ssrc} rtx_ssrc={rtx_ssrc} rid={video_rid:?} from_ready={from_ready}"
+                                );
                                 let address: IpAddr = data["ip"].as_str().ok_or("Missing voice server address")?.parse().map_err(|_| "Invalid voice server address")?;
                                 if !public_ip(address) && !(cfg!(test) && allow_loopback && address.is_loopback()) {
                                     return Err("Voice server advertised a nonpublic address");
@@ -1266,6 +1323,7 @@ pub(crate) async fn run(
                                     return Err("Required voice transport encryption is unavailable");
                                 }
                                 let socket = UdpSocket::bind(if address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.map_err(|_| "Could not bind voice UDP socket")?;
+                                enlarge_voice_buffers(&socket);
                                 socket.connect(SocketAddr::new(address, port)).await.map_err(|_| "Could not connect voice UDP socket")?;
                                 socket.send(&discovery_request(ssrc)).await.map_err(|_| "Voice UDP discovery failed")?;
                                 udp = Some(socket);
@@ -1293,6 +1351,12 @@ pub(crate) async fn run(
                                 }
                                 encryption = Some(Encryption::new(&key));
                                 secured_at = Some(Instant::now());
+                                log::info!(
+                                    "voice session: mode={:?} audio_codec={:?} video_codec={:?}",
+                                    data["mode"].as_str(),
+                                    data["audio_codec"].as_str(),
+                                    data["video_codec"].as_str()
+                                );
                                 // Register the audio SSRC without sending media.
                                 json_send(&mut ws, speaking(false, ssrc)).await?;
                                 send(&mut ws, Message::Binary(dave.key_package()?.into())).await?;
@@ -1411,6 +1475,12 @@ pub(crate) async fn run(
                                 speaking_now = false;
                                 silence = 0;
                                 resuming = false;
+                                video_announced = false;
+                                awaiting_keyframe = true;
+                                camera_frames_sent = 0;
+                                if let Some(source) = &mut video {
+                                    invalidate_camera(source);
+                                }
                             }
                             // Client connect with SSRCs (video-capable clients); only audio is used.
                             12 => {
@@ -1423,7 +1493,7 @@ pub(crate) async fn run(
                                 }
                                 // Their camera. (Nothing here may end the call: a camera that
                                 // cannot be shown is simply not shown.)
-                                if user != credentials.user && let Some(sources) = camera_sources(data) {
+                                if user != credentials.user && dave.contains(user) && let Some(sources) = camera_sources(data) {
                                     let keep: Vec<u32> = sources.iter().map(|(ssrc, _)| *ssrc).collect();
                                     receivers.retain_user_sources(user, &keep);
                                     let mut bound = false;
@@ -1451,8 +1521,22 @@ pub(crate) async fn run(
                                     }
                                 }
                             }
-                            // Media sink wants, codecs, backend version, client flags/platform and any
-                            // future informational opcode: nothing for an audio-only client to do.
+                            // Session Update (codecs negotiated dynamically)
+                            14 => {
+                                log::info!(
+                                    "voice codecs updated: audio={:?} video={:?}",
+                                    data["audio_codec"].as_str(),
+                                    data["video_codec"].as_str()
+                                );
+                            }
+                            // Media Sink Wants: viewer wants our camera, nudge a fresh keyframe
+                            15 => {
+                                if video_announced && let Some(source) = &video {
+                                    source.keyframe.store(true, Atomic::Release);
+                                }
+                            }
+                            // Backend version, client flags/platform and any
+                            // future informational opcode: nothing else to do.
                             _ => {}
                         }
                     }

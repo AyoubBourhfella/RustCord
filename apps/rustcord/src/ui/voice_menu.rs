@@ -58,6 +58,8 @@ pub enum Sub {
     OutputDevice,
     /// "Mute Channel" durations.
     MuteFor,
+    /// "Move to" target voice channels (for admins / MOVE_MEMBERS).
+    MoveTo,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +96,7 @@ enum Act {
     Message(Id),
     ServerMute(Id, bool),
     ServerDeaf(Id, bool),
+    MoveUser(Id, Id),
     Disconnect(Id),
     CopyId(Id),
     /// Mute a channel for this many seconds (-1: until unmuted), or unmute (None).
@@ -603,6 +606,12 @@ impl RustCord {
                             if can_deafen && check_row(ui, &t, "Server Deafen", flags.server_deaf).clicked() {
                                 acts.push(Act::ServerDeaf(uid, !flags.server_deaf));
                             }
+                            if can_move {
+                                let rr = sub_row(ui, &t, "Move to", "", menu.sub.is_some_and(|(s, _)| s == Sub::MoveTo));
+                                if rr.hovered() {
+                                    new_sub = Some((Sub::MoveTo, rr.rect.top()));
+                                }
+                            }
                             if (can_move || is_me) && item_row(ui, &t, None, "Disconnect", true).clicked() {
                                 acts.push(Act::Disconnect(uid));
                             }
@@ -631,7 +640,7 @@ impl RustCord {
             let choices = match which {
                 Sub::InputDevice => Some(self.voice_ui.device_choices(true)),
                 Sub::OutputDevice => Some(self.voice_ui.device_choices(false)),
-                Sub::InputProfile | Sub::MuteFor => None,
+                Sub::InputProfile | Sub::MuteFor | Sub::MoveTo => None,
             };
             let loading = self.voice_ui.devices.is_none();
             // Wide enough for the longest device name (Discord's grows too).
@@ -663,10 +672,33 @@ impl RustCord {
                                 }
                             }
                         }
+                        None if which == Sub::MoveTo => {
+                            if let VoiceMenuKind::User(uid) = menu.kind {
+                                if let Some((Some(g), cur_ch)) = self.voice_place_of(uid) {
+                                    let mut vchs: Vec<_> = self
+                                        .store
+                                        .channels
+                                        .values()
+                                        .filter(|c| c.guild_id == Some(g) && discord::model::channel_kind::is_voice(c.kind) && c.id != cur_ch)
+                                        .collect();
+                                    vchs.sort_by_key(|c| (c.position, c.id.0));
+                                    if vchs.is_empty() {
+                                        ui.label(egui::RichText::new("  No other voice channels").size(13.0).color(t.text_muted));
+                                    } else {
+                                        for c in vchs {
+                                            let label = c.name.as_deref().unwrap_or("Voice");
+                                            if item_row(ui, &t, Some(icon::VOICE), label, false).clicked() {
+                                                acts.push(Act::MoveUser(uid, c.id));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         None => {
                             for (on, title) in [(true, "Voice Isolation"), (false, "Studio")] {
                                 let r = radio_row(ui, &t, title, iso == on);
-                                let r = r.on_hover_text(if on { "Cuts background noise (RNNoise)." } else { "No processing: your microphone as it is." });
+                                let r = r.on_hover_text(if on { "Hybrid WebRTC + AI noise suppression." } else { "No processing: your microphone as it is." });
                                 if r.clicked() {
                                     acts.push(Act::Isolation(on));
                                 }
@@ -790,6 +822,12 @@ impl RustCord {
                     if let Some(g) = self.voice_place_of(uid).and_then(|(g, _)| g) {
                         self.api("voice-mod", reqwest::Method::PATCH, format!("/guilds/{g}/members/{uid}"), Some(serde_json::json!({ "deaf": on })));
                     }
+                }
+                Act::MoveUser(uid, target_ch) => {
+                    if let Some(g) = self.voice_place_of(uid).and_then(|(g, _)| g) {
+                        self.move_voice_member(g, uid, target_ch);
+                    }
+                    close = true;
                 }
                 Act::Disconnect(uid) => {
                     if Some(uid) == me {

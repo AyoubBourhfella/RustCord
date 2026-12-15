@@ -396,6 +396,10 @@ pub struct LocalPrefs {
     pub skin_tone: u8,
     /// Closing the window keeps RustCord running in the notification area.
     pub close_to_tray: bool,
+    /// One-time migration marker so existing Windows configs default to close-to-tray.
+    pub close_to_tray_v2: bool,
+    /// Global multi-key hotkeys (1..=3 virtual-key codes per action).
+    pub keybinds: CustomKeybinds,
     // ---- Notifications ----
     /// Windows notifications for DMs and mentions while you're elsewhere.
     pub desktop_notifications: bool,
@@ -470,14 +474,51 @@ pub struct LocalPrefs {
     /// A plain message box: no emoji pictures, no typing effects.
     pub legacy_chat_input: bool,
     pub debug_logging: bool,
+    /// Log CPU %, RAM, FPS, GPU renderer and top repaint causes every 5 s to `resource-usage.log`.
+    pub resource_logging: bool,
     /// List rows (channels, DMs, members): 0 compact, 1 default, 2 spacious.
     pub ui_density: u8,
     /// How long RustCord's pop-up messages stay, in seconds (5 by default).
     pub toast_seconds: u32,
     /// Settings → Experimental.
     pub experiments: Experiments,
+    /// Built-in music player volume (0.0..=1.5).
+    pub music_volume: f32,
+    /// Performance mode: 0 = Normal, 1 = Eco (lower resource usage), 2 = Ultra (maximum resource saving).
+    pub performance_mode: u8,
     /// Sites whose links open without "Leaving RustCord" (their subdomains too).
     pub trusted_domains: Vec<String>,
+}
+
+/// Custom 1..=3 key global keybinds (virtual-key codes, canonicalized).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CustomKeybinds {
+    pub ptt: Vec<u32>,
+    pub toggle_mute: Vec<u32>,
+    pub toggle_deafen: Vec<u32>,
+    pub overlay_lock: Vec<u32>,
+    pub overlay_toggle: Vec<u32>,
+    pub music_play_pause: Vec<u32>,
+    pub music_next: Vec<u32>,
+    pub music_prev: Vec<u32>,
+    pub stop_soundboard: Vec<u32>,
+}
+
+impl Default for CustomKeybinds {
+    fn default() -> Self {
+        Self {
+            ptt: Vec::new(),
+            toggle_mute: vec![0x11, 0x10, 0x4D],   // Ctrl + Shift + M
+            toggle_deafen: vec![0x11, 0x10, 0x44], // Ctrl + Shift + D
+            overlay_lock: vec![0x10, 0xC0],        // Shift + `
+            overlay_toggle: vec![0x11, 0x10, 0x4F], // Ctrl + Shift + O
+            music_play_pause: Vec::new(),
+            music_next: Vec::new(),
+            music_prev: Vec::new(),
+            stop_soundboard: Vec::new(),
+        }
+    }
 }
 
 /// Settings → Experimental: RustCord features still being tried out.
@@ -520,7 +561,9 @@ impl Default for LocalPrefs {
             // Off until switched on: it contacts RustCord's own server.
             share_rustcord: false,
             skin_tone: 0,
-            close_to_tray: false,
+            close_to_tray: true,
+            close_to_tray_v2: true,
+            keybinds: CustomKeybinds::default(),
             desktop_notifications: true,
             unread_badge: true,
             sound_message: true,
@@ -561,10 +604,13 @@ impl Default for LocalPrefs {
             image_descriptions: true,
             legacy_chat_input: false,
             debug_logging: false,
+            resource_logging: false,
             ui_density: 1,
             toast_seconds: 5,
             animate_stickers: 0,
             experiments: Experiments::default(),
+            music_volume: 0.7,
+            performance_mode: 0,
             trusted_domains: Vec::new(),
         }
     }
@@ -587,10 +633,15 @@ pub struct AccountTheme {
 static PREFS_SEEN: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
 
 pub fn load_prefs(dir: Option<&Path>) -> LocalPrefs {
-    let prefs: LocalPrefs =
+    let mut prefs: LocalPrefs =
         dir.and_then(|d| std::fs::read_to_string(d.join("prefs.json")).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     if let (Ok(mut seen), Ok(v)) = (PREFS_SEEN.lock(), serde_json::to_value(&prefs)) {
         *seen = Some(v);
+    }
+    if !prefs.close_to_tray_v2 {
+        prefs.close_to_tray = true;
+        prefs.close_to_tray_v2 = true;
+        save_prefs(dir, &prefs);
     }
     prefs
 }
@@ -700,9 +751,18 @@ pub fn apply_prefs(prefs: &LocalPrefs) {
     crate::ui::IMAGE_ALT.store(prefs.image_descriptions, Relaxed);
     crate::ui::LEGACY_INPUT.store(prefs.legacy_chat_input, Relaxed);
     crate::diagnostics::set_debug(prefs.debug_logging);
+    crate::diagnostics::resource_log::set_enabled(prefs.resource_logging);
     crate::ui::HOUR24.store(prefs.hour24, Relaxed);
     crate::spellcheck::ENABLED.store(prefs.spellcheck, Relaxed);
     crate::ui::STICKER_ANIM.store(prefs.animate_stickers.min(2), Relaxed);
+    let perf = prefs.performance_mode.min(2);
+    crate::ui::PERF_MODE.store(perf, Relaxed);
+    let cursor_ms = match perf {
+        0 => 16,
+        1 => 33,
+        _ => 66,
+    };
+    egui_winit::CURSOR_REPAINT_MS.store(cursor_ms, Relaxed);
 }
 
 /// Server folders left open last time (Discord remembers them too).
@@ -782,11 +842,13 @@ impl RustCord {
     /// Apply a pick: react, or insert into the composer.
     pub fn pick_emoji(&mut self, picked: PickedEmoji, keep_open: bool) {
         let Some(picker) = self.emoji_picker.as_ref() else { return };
-        // (The pickers don't offer these; a Nitro-locked emoji would reach
-        // Discord as plain ":name:" text.)
-        if let PickedEmoji::Custom { id, .. } = &picked {
-            if self.custom_emoji_access(*id, picker.target.channel(self.compose.poll.as_ref())) != EmojiAccess::Usable {
-                return;
+        // Poll answers require usable native emojis; reactions (including custom emojis from
+        // other servers) and composer inserts allow picking from any shared server.
+        if emoji_pick_requires_usable(&picker.target) {
+            if let PickedEmoji::Custom { id, .. } = &picked {
+                if self.custom_emoji_access(*id, picker.target.channel(self.compose.poll.as_ref())) != EmojiAccess::Usable {
+                    return;
+                }
             }
         }
         match (&picker.target, &picked) {
@@ -802,7 +864,15 @@ impl RustCord {
                 let (user, status) = (*user, status.clone());
                 let emoji = match &picked {
                     PickedEmoji::Unicode(e) => e.clone(),
-                    PickedEmoji::Custom { id, name, animated } => format!("<{}:{name}:{id}>", if *animated { "a" } else { "" }),
+                    PickedEmoji::Custom { id, name, animated } => {
+                        if self.custom_emoji_access(*id, None) == EmojiAccess::Usable {
+                            format!("<{}:{name}:{id}>", if *animated { "a" } else { "" })
+                        } else if *animated {
+                            format!("https://cdn.discordapp.com/emojis/{id}.gif?size=48")
+                        } else {
+                            format!("https://cdn.discordapp.com/emojis/{id}.webp?size=48&quality=lossless")
+                        }
+                    }
                 };
                 self.emoji_picker = None;
                 self.status_interaction(user, &status, "Reacted", &emoji);
@@ -858,18 +928,26 @@ impl RustCord {
             guilds.insert(0, g);
         }
         let lookup = |name: &str| -> Option<String> {
+            // Prefer natively usable emoji first (this server / Nitro), then any other server's emoji.
+            let mut fallback: Option<(bool, Id)> = None;
             for g in &guilds {
-                let found = self.store.guilds.get(g).and_then(|gs| {
-                    gs.guild.emojis.iter().find(|e| {
-                        e.name.as_deref() == Some(name)
-                            && e.id.is_some()
-                            && e.available != Some(false)
-                            && rules.access(*g, e.animated, e.managed) == EmojiAccess::Usable
-                    })
-                });
-                if let Some(e) = found {
-                    return Some(format!("<{}:{}:{}>", if e.animated { "a" } else { "" }, name, e.id.unwrap_or_default()));
+                if let Some(gs) = self.store.guilds.get(g) {
+                    for e in &gs.guild.emojis {
+                        if e.name.as_deref() == Some(name) && e.available != Some(false) {
+                            if let Some(id) = e.id {
+                                if rules.access(*g, e.animated, e.managed) == EmojiAccess::Usable {
+                                    return Some(format!("<{}:{}:{}>", if e.animated { "a" } else { "" }, name, id));
+                                }
+                                if fallback.is_none() {
+                                    fallback = Some((e.animated, id));
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            if let Some((animated, id)) = fallback {
+                return Some(format!("<{}:{}:{}>", if animated { "a" } else { "" }, name, id));
             }
             crate::emoji::by_any_name(name)
                 .map(str::to_string)
@@ -924,6 +1002,56 @@ impl RustCord {
                     rest = after;
                 }
             }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Convert any `<:name:id>` / `<a:name:id>` tokens in `text` (outside inline/fenced code)
+    /// that cannot be sent natively in `channel` (other servers' or animated emojis without Nitro)
+    /// into crisp 48px Discord CDN image links so they render everywhere.
+    pub fn resolve_external_emojis(&self, text: &str, channel: Id) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut in_code = false;
+        let mut rest = text;
+        while let Some(i) = rest.find(['`', '<']) {
+            out.push_str(&rest[..i]);
+            let c = rest.as_bytes()[i];
+            rest = &rest[i..];
+            if c == b'`' {
+                in_code = !in_code;
+                out.push('`');
+                rest = &rest[1..];
+                continue;
+            }
+            if !in_code {
+                if let Some(end) = rest.find('>').filter(|&e| e < 120) {
+                    let token = &rest[..=end];
+                    if let Some((animated, id)) = parse_custom_emoji_token(token) {
+                        if self.custom_emoji_access(id, Some(channel)) != EmojiAccess::Usable {
+                            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                                out.push(' ');
+                            }
+                            let url = if animated {
+                                format!("https://cdn.discordapp.com/emojis/{id}.gif?size=48")
+                            } else {
+                                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=48&quality=lossless")
+                            };
+                            out.push_str(&url);
+                            rest = &rest[end + 1..];
+                            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                                out.push(' ');
+                            }
+                            continue;
+                        }
+                    }
+                    out.push_str(token);
+                    rest = &rest[end + 1..];
+                    continue;
+                }
+            }
+            out.push('<');
+            rest = &rest[1..];
         }
         out.push_str(rest);
         out
@@ -1137,6 +1265,9 @@ impl RustCord {
     /// Resting the pointer on a channel / DM for a moment starts loading its
     /// messages, so they're usually there by the time you click.
     pub fn hover_prefetch(&mut self, channel: Id) {
+        if crate::ui::performance_mode() >= 2 {
+            return;
+        }
         let is_text = self.store.channels.get(&channel).is_some_and(|c| discord::model::channel_kind::is_text(c.kind));
         if !is_text {
             return;
@@ -1287,7 +1418,9 @@ impl RustCord {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             // The text goes through an environment variable, never the command line.
-            let spawned = std::process::Command::new("powershell")
+            let sysroot = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            let ps = sysroot.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            let spawned = std::process::Command::new(ps)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -1557,10 +1690,44 @@ impl RustCord {
     }
 }
 
+/// Whether `target` requires `EmojiAccess::Usable` before accepting a custom emoji.
+fn emoji_pick_requires_usable(target: &PickerTarget) -> bool {
+    matches!(target, PickerTarget::PollAnswer(_))
+}
+
+/// Parse `<:name:id>` or `<a:name:id>` into `(animated, Id)`.
+fn parse_custom_emoji_token(token: &str) -> Option<(bool, Id)> {
+    let inner = token.strip_prefix('<')?.strip_suffix('>')?;
+    let (animated, rest) = if let Some(r) = inner.strip_prefix("a:") {
+        (true, r)
+    } else if let Some(r) = inner.strip_prefix(':') {
+        (false, r)
+    } else {
+        return None;
+    };
+    let (name, id_str) = rest.split_once(':')?;
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((animated, Id(id_str.parse().ok()?)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::merge_changed;
+    use super::{merge_changed, parse_custom_emoji_token};
+    use discord::model::Id;
     use serde_json::json;
+
+    #[test]
+    fn parses_custom_emoji_tokens() {
+        assert_eq!(parse_custom_emoji_token("<:pepe:1234567890>"), Some((false, Id(1234567890))));
+        assert_eq!(parse_custom_emoji_token("<a:party:9876543210>"), Some((true, Id(9876543210))));
+        assert_eq!(parse_custom_emoji_token("<@1234567890>"), None);
+        assert_eq!(parse_custom_emoji_token("<:bad-name:123>"), None);
+    }
 
     #[test]
     fn typing_animation_keeps_keyboard_zoom() {
@@ -1598,5 +1765,21 @@ mod tests {
         assert_eq!(merge_changed(Some(json!({ "zoom": 1.5 })), None, &now), now);
         // A field the file doesn't have yet (a newer RustCord's) is added.
         assert_eq!(merge_changed(Some(json!({ "zoom": 1.5 })), Some(&now), &now), json!({ "zoom": 1.5, "hour24": true }));
+    }
+
+    #[test]
+    fn reactions_allow_other_server_emojis_while_polls_require_usable() {
+        assert!(!super::emoji_pick_requires_usable(&super::PickerTarget::React {
+            channel: Id(1),
+            msg: Id(2),
+        }));
+        assert!(!super::emoji_pick_requires_usable(&super::PickerTarget::StatusReact {
+            user: Id(3),
+            status: "hi".into(),
+        }));
+        assert!(!super::emoji_pick_requires_usable(&super::PickerTarget::Insert {
+            channel: Id(1),
+        }));
+        assert!(super::emoji_pick_requires_usable(&super::PickerTarget::PollAnswer(0)));
     }
 }

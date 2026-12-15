@@ -51,6 +51,14 @@ pub struct AudioPlayer {
     cue_sounds: HashMap<&'static str, Arc<[u8]>>,
     /// The looping call sound (outgoing "calling" or incoming "ringing").
     ring: Option<(Cue, Sink)>,
+    /// Active soundboard effects (kept so "Stop Sounds" can silence them).
+    effect_sinks: Vec<Sink>,
+    /// Active one-shot voice/notification cue sinks (kept alive cleanly until finished).
+    cue_sinks: Vec<Sink>,
+    /// Last time each cue played (debounces simultaneous gateway/local events).
+    last_cue: HashMap<&'static str, std::time::Instant>,
+    /// When `output` was opened, so idle default-device changes can re-open cleanly.
+    output_opened_at: Option<std::time::Instant>,
 }
 
 /// The sounds Discord's client plays, when it plays them. They are Discord's own files,
@@ -205,22 +213,39 @@ impl AudioPlayer {
         self.current.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused())
     }
 
+    fn ensure_output(&mut self) -> Result<&MixerDeviceSink, String> {
+        self.prune_finished_effects();
+        if self.output.is_some()
+            && !self.is_playing()
+            && self.ring.is_none()
+            && self.effect_sinks.is_empty()
+            && self.cue_sinks.is_empty()
+            && self.output_opened_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            // Periodically reopen idle output so Windows default-device switches take effect.
+            self.output = None;
+        }
+        if self.output.is_none() {
+            let mut out = DeviceSinkBuilder::open_default_sink().map_err(|e| format!("No audio output device: {e}"))?;
+            out.log_on_drop(false);
+            self.output = Some(out);
+            self.output_opened_at = Some(std::time::Instant::now());
+        }
+        Ok(self.output.as_ref().expect("output initialised"))
+    }
+
     /// Start playing `url` from bytes. Errors are human-readable.
     pub fn start(&mut self, url: &str, bytes: Arc<[u8]>) -> Result<(), String> {
         self.waiting_for = None;
         if let Some(old) = self.current.take() {
             old.sink.stop();
         }
-        if self.output.is_none() {
-            let mut out = DeviceSinkBuilder::open_default_sink().map_err(|e| format!("No audio output device: {e}"))?;
-            out.log_on_drop(false);
-            self.output = Some(out);
-        }
-        let output = self.output.as_ref().expect("output initialised");
+        let muted = self.muted;
         let decoder = decode(bytes).map_err(|e| format!("Can't play this file: {e}"))?;
         let duration = decoder.total_duration();
+        let output = self.ensure_output()?;
         let sink = Sink::connect_new(output.mixer());
-        sink.set_volume(if self.muted { 0.0 } else { 1.0 });
+        sink.set_volume(if muted { 0.0 } else { 1.0 });
         sink.append(decoder);
         self.current = Some(Playing { url: url.to_string(), sink, duration });
         Ok(())
@@ -231,16 +256,29 @@ impl AudioPlayer {
     where
         S: Source + Send + 'static,
     {
-        if self.output.is_none() {
-            let mut out = DeviceSinkBuilder::open_default_sink().map_err(|e| format!("No audio output device: {e}"))?;
-            out.log_on_drop(false);
-            self.output = Some(out);
-        }
-        let output = self.output.as_ref().expect("output initialised");
+        let output = self.ensure_output()?;
         let sink = Sink::connect_new(output.mixer());
         sink.pause();
         sink.append(source);
         Ok(sink)
+    }
+
+    /// Open a playing sink for the built-in music player, sharing the audio output device.
+    pub fn open_music_sink<S>(&mut self, source: S, volume: f32) -> Result<Sink, String>
+    where
+        S: Source + Send + 'static,
+    {
+        let output = self.ensure_output()?;
+        let sink = Sink::connect_new(output.mixer());
+        sink.set_volume(volume.clamp(0.0, 2.0));
+        sink.append(source);
+        Ok(sink)
+    }
+
+    /// Drop finished soundboard and cue sinks so handles don't accumulate.
+    pub fn prune_finished_effects(&mut self) {
+        self.effect_sinks.retain(|s| !s.empty());
+        self.cue_sinks.retain(|s| !s.empty());
     }
 
     /// Remember a downloaded audio file. Only the last few are kept: each
@@ -287,8 +325,17 @@ impl AudioPlayer {
         }
     }
 
+    /// Stop all currently playing soundboard effects (local speakers + voice call injection).
+    pub fn stop_effects(&mut self) {
+        for s in self.effect_sinks.drain(..) {
+            s.stop();
+        }
+        voice::stop_soundboard_pcm();
+    }
+
     /// Play a soundboard sound (fire and forget; several may overlap).
     pub fn play_effect(&mut self, bytes: Arc<[u8]>, volume: f32) {
+        self.effect_sinks.retain(|s| !s.empty());
         if self.output.is_none() {
             match DeviceSinkBuilder::open_default_sink() {
                 Ok(mut out) => {
@@ -308,7 +355,7 @@ impl AudioPlayer {
                 let sink = Sink::connect_new(output.mixer());
                 sink.set_volume(volume.clamp(0.0, 2.0));
                 sink.append(decoder);
-                sink.detach();
+                self.effect_sinks.push(sink);
             }
             // Ogg Opus (rodio has no Opus): decode it with the calls' libopus.
             Err(e) => match voice::decode_ogg_opus(&bytes_for_opus) {
@@ -317,7 +364,7 @@ impl AudioPlayer {
                     let sink = Sink::connect_new(output.mixer());
                     sink.set_volume(volume.clamp(0.0, 2.0));
                     sink.append(rodio::buffer::SamplesBuffer::new(ch, rate, pcm));
-                    sink.detach();
+                    self.effect_sinks.push(sink);
                 }
                 None => {
                     let magic: String = bytes_for_opus.iter().take(12).map(|b| if b.is_ascii_graphic() { *b as char } else { '.' }).collect();
@@ -325,6 +372,56 @@ impl AudioPlayer {
                 }
             },
         }
+    }
+
+    /// Decode an audio clip (MP3/WAV/OGG/FLAC/M4A/AAC/Ogg Opus) into 48 kHz mono f32 PCM
+    /// suitable for injecting into a Discord voice call (capped at 30 seconds).
+    pub fn decode_to_mono_48k(bytes: Arc<[u8]>) -> Result<Vec<f32>, String> {
+        const MAX_OUT: usize = 48_000 * 30;
+        let (channels, rate, interleaved): (usize, u32, Vec<f32>) = match decode(bytes.clone()) {
+            Ok(dec) => {
+                let ch = dec.channels().get().max(1) as usize;
+                let sr = dec.sample_rate().get().max(1);
+                let max_in = ((sr as usize).saturating_mul(30)).saturating_mul(ch);
+                let samples: Vec<f32> = dec.take(max_in).collect();
+                (ch, sr, samples)
+            }
+            Err(e) => match voice::decode_ogg_opus(&bytes) {
+                Some((ch, pcm)) => (ch.max(1) as usize, 48_000, pcm),
+                None => return Err(format!("Couldn't decode audio clip: {e}")),
+            },
+        };
+        if interleaved.is_empty() {
+            return Err("Audio clip is empty.".into());
+        }
+        // Downmix to mono.
+        let mut mono = Vec::with_capacity(interleaved.len() / channels);
+        if channels == 1 {
+            mono.extend_from_slice(&interleaved);
+        } else {
+            let inv = 1.0 / channels as f32;
+            for frame in interleaved.chunks_exact(channels) {
+                let sum: f32 = frame.iter().copied().sum();
+                mono.push(sum * inv);
+            }
+        }
+        if rate == 48_000 {
+            mono.truncate(MAX_OUT);
+            return Ok(mono);
+        }
+        // Linear resample from `rate` to 48_000 Hz.
+        let out_len = (((mono.len() as u64) * 48_000) / rate as u64).min(MAX_OUT as u64) as usize;
+        let mut out = Vec::with_capacity(out_len);
+        let ratio = rate as f64 / 48_000.0;
+        for i in 0..out_len {
+            let pos = i as f64 * ratio;
+            let idx = pos.floor() as usize;
+            let frac = (pos - idx as f64) as f32;
+            let a = mono.get(idx).copied().unwrap_or(0.0);
+            let b = mono.get(idx + 1).copied().unwrap_or(a);
+            out.push(a + (b - a) * frac);
+        }
+        Ok(out)
     }
 
     /// Load Discord's cached sounds; returns the URLs of those still to download.
@@ -362,31 +459,41 @@ impl AudioPlayer {
     }
 
     fn open_output(&mut self) -> Option<&MixerDeviceSink> {
-        if self.output.is_none() {
-            match DeviceSinkBuilder::open_default_sink() {
-                Ok(mut out) => {
-                    out.log_on_drop(false);
-                    self.output = Some(out);
-                }
-                Err(e) => {
-                    log::warn!("voice cue: no audio output: {e}");
-                    return None;
-                }
+        match self.ensure_output() {
+            Ok(out) => Some(out),
+            Err(e) => {
+                log::warn!("voice cue: {e}");
+                None
             }
         }
-        self.output.as_ref()
     }
 
     /// Play one of Discord's sounds on the system's default speakers. Independent of the
     /// call's own audio, so a deafen cue is heard even though the call just went silent.
-    /// Silent until Discord's file has been downloaded.
     pub fn cue(&mut self, cue: Cue, volume: f32) {
-        let Some(decoder) = self.cue_sounds.get(cue.asset().0).cloned().and_then(|bytes| decode(bytes).ok()) else { return };
+        let name = cue.asset().0;
+        let now = std::time::Instant::now();
+        if self.last_cue.get(name).is_some_and(|t| now.duration_since(*t) < Duration::from_millis(600)) {
+            return;
+        }
+        let Some(bytes) = self.cue_sounds.get(name).cloned() else {
+            log::debug!("voice cue: '{name}' not cached yet");
+            return;
+        };
+        let decoder = match decode(bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                log::warn!("voice cue: failed to decode '{name}': {e}");
+                return;
+            }
+        };
         let Some(output) = self.open_output() else { return };
         let sink = Sink::connect_new(output.mixer());
-        sink.set_volume(volume.clamp(0.0, 2.0));
+        let vol = if volume <= 0.0 { 0.0 } else { volume.clamp(0.05, 2.0) };
+        sink.set_volume(vol);
         sink.append(decoder);
-        sink.detach();
+        self.cue_sinks.push(sink);
+        self.last_cue.insert(name, now);
     }
 
     /// The looping call sound that should be playing now (`None`: silence). Cheap to call

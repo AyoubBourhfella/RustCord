@@ -283,15 +283,24 @@ fn video_extension(url: &str) -> &'static str {
 }
 
 /// Download `url` to a temporary file, in pieces (never whole in memory).
-fn download_to_file(url: &str, stop: &AtomicBool) -> Result<String, String> {
+fn download_to_file(url: &str, stop: &AtomicBool) -> Result<std::path::PathBuf, String> {
     use std::io::Write;
+    let parsed = url::Url::parse(url).map_err(|_| "invalid video URL".to_string())?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("only HTTPS videos can be played".to_string());
+    }
     let dir = temp_dir().ok_or("no cache folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{:016x}.{}", rand::random::<u64>(), video_extension(url)));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .redirect(discord::http::https_only_redirects())
+        .build()
+        .map_err(|e| e.to_string())?;
     // (Errors without the address: attachment links are signed.)
     rt.block_on(async {
-        let mut r = reqwest::get(url).await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
+        let mut r = client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
         let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
         let mut written = 0u64;
         while let Some(piece) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
@@ -306,13 +315,23 @@ fn download_to_file(url: &str, stop: &AtomicBool) -> Result<String, String> {
         }
         Ok(())
     })?;
-    Ok(path.to_string_lossy().into_owned())
+    Ok(path)
+}
+
+#[derive(Clone)]
+enum Source {
+    Url(String),
+    Local(std::path::PathBuf),
 }
 
 fn run(url: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|_| "Invalid video URL".to_string())?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Only HTTPS videos can be played.".to_string());
+    }
     // Stream it; if Windows can't open the address itself, fall back to a
     // downloaded copy on disk.
-    let mut source = url.to_string();
+    let mut source = Source::Url(url.to_string());
     let mut audio_running = false;
     loop {
         if !audio_running {
@@ -323,10 +342,10 @@ fn run(url: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Conte
             Ok(()) => {}
             Err(e) => {
                 let never_started = shared.lock().map(|s| !s.started).unwrap_or(false);
-                if never_started && source == url && !ctl.stop.load(Ordering::Relaxed) {
+                if never_started && matches!(&source, Source::Url(u) if u == url) && !ctl.stop.load(Ordering::Relaxed) {
                     log::info!("video: couldn't stream ({e}); downloading it instead");
                     clear_temp();
-                    source = download_to_file(url, &ctl.stop).map_err(|e| format!("Couldn't load the video: {e}"))?;
+                    source = Source::Local(download_to_file(url, &ctl.stop).map_err(|e| format!("Couldn't load the video: {e}"))?);
                     audio_running = false;
                     continue;
                 }
@@ -360,7 +379,7 @@ fn run(url: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Conte
 /// The sound thread: decodes blocks into a small queue the audio output
 /// drains; a full queue (paused, or simply ahead) makes it wait.
 #[cfg(windows)]
-fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
+fn spawn_audio(source: Source, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
     let _ = std::thread::Builder::new().name("rustcord-video-audio".into()).spawn(move || {
         let (tx, rx) = sync_channel::<(u64, Vec<f32>)>(AUDIO_QUEUE);
         let mut rx = Some(rx);
@@ -405,18 +424,22 @@ fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
             }
             send(&tx, (gen.get(), pcm))
         };
-        if let Err(e) = crate::video::mp4_audio_stream(crate::video::MediaSrc::Url(&source), &mut seek, &mut on_format, &mut on_chunk) {
+        let media = match &source {
+            Source::Url(u) => crate::video::MediaSrc::Url(u),
+            Source::Local(p) => crate::video::MediaSrc::LocalFile(p),
+        };
+        if let Err(e) = crate::video::mp4_audio_stream(media, &mut seek, &mut on_format, &mut on_chunk) {
             log::debug!("video: no sound ({e})");
         }
     });
 }
 
 #[cfg(not(windows))]
-fn spawn_audio(_: String, _: Arc<Mutex<Shared>>, _: Arc<Ctl>) {}
+fn spawn_audio(_: Source, _: Arc<Mutex<Shared>>, _: Arc<Ctl>) {}
 
 /// Decode from the start (or the pending seek) to the end, at real speed.
 #[cfg(windows)]
-fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
+fn play_once(source: &Source, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
     use std::cell::Cell;
     // (wall clock, video time) that frames are paced against.
     let clock: Cell<Option<(Instant, f64)>> = Cell::new(None);
@@ -486,11 +509,15 @@ fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &eg
         }
         !stopped()
     };
-    crate::video::mp4_frames_ctl(crate::video::MediaSrc::Url(source), &fit, &mut seek, &mut on_duration, &mut on_frame)
+    let media = match source {
+        Source::Url(u) => crate::video::MediaSrc::Url(u),
+        Source::Local(p) => crate::video::MediaSrc::LocalFile(p),
+    };
+    crate::video::mp4_frames_ctl(media, &fit, &mut seek, &mut on_duration, &mut on_frame)
 }
 
 #[cfg(not(windows))]
-fn play_once(_: &str, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>, _: &egui::Context) -> Result<(), String> {
+fn play_once(_: &Source, _: &Arc<Mutex<Shared>>, _: &Arc<Ctl>, _: &egui::Context) -> Result<(), String> {
     Err("Videos play on Windows only for now.".into())
 }
 

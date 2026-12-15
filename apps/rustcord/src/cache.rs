@@ -136,6 +136,15 @@ pub fn remove_stale() {
 /// elsewhere), so what it leaves is deleted piece by piece: private data is
 /// never kept just because the quick way was refused.
 pub fn remove_tree(path: &std::path::Path) -> bool {
+    // Never follow a symlink/junction during recursive deletion.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
+            return !path.exists();
+        }
+    } else {
+        return true;
+    }
     if path.is_dir() && std::fs::remove_dir_all(path).is_err() {
         if let Ok(rd) = std::fs::read_dir(path) {
             for e in rd.flatten() {
@@ -278,9 +287,14 @@ pub fn save_ready(account: Id, mut d: Value) {
 
 /// The account as of the last READY, if a snapshot exists.
 pub fn load_ready(account: Id) -> Option<Value> {
+    const MAX_READY_JSON: u64 = 128 * 1024 * 1024;
     let bytes = seal::open(&std::fs::read(ready_path(account)?).ok()?)?;
-    let mut json = Vec::with_capacity(bytes.len() * 6);
-    flate2::read::ZlibDecoder::new(&bytes[..]).read_to_end(&mut json).ok()?;
+    let mut json = Vec::with_capacity(bytes.len().saturating_mul(6).min(4 * 1024 * 1024));
+    let dec = flate2::read::ZlibDecoder::new(&bytes[..]);
+    dec.take(MAX_READY_JSON + 1).read_to_end(&mut json).ok()?;
+    if json.len() as u64 > MAX_READY_JSON {
+        return None;
+    }
     let v: Value = serde_json::from_slice(&json).ok()?;
     (v["user"]["id"].as_str() == Some(account.to_string().as_str())).then_some(v)
 }

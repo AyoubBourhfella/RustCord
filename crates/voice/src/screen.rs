@@ -34,15 +34,14 @@ mod hardware;
 
 pub(crate) const MAX_RAW_BYTES: usize = 3840 * 2160 * 4;
 pub(crate) const MAX_ENCODED_BYTES: usize = 2 * 1024 * 1024;
-/// Widest local preview handed to the application: sharp on a large tile, yet a quarter of
-/// a 1440p frame's pixels.
-pub(crate) const PREVIEW_WIDTH: usize = 1280;
+/// Widest local preview handed to the application: sharp on a call tile, quarter the pixels of 1280p.
+pub(crate) const PREVIEW_WIDTH: usize = 640;
 /// Seconds between periodic keyframes. Viewers that lose a picture or join late ask for
 /// one (PLI); the periodic ones only bound recovery if such a request gets lost. Each IDR
 /// costs many predicted frames' worth of bits, so they are kept rare (Serein used 2 s).
 pub(crate) const KEYFRAME_SECONDS: u32 = 5;
 /// The preview refreshes at most this often, and only while the application reads it.
-const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(66);
+const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Longest system-audio chunk accepted from the OS: 100 ms of 48 kHz stereo.
 pub(crate) const MAX_AUDIO_SAMPLES: usize = 4800 * 2;
 pub(crate) const MAX_SHARE_WIDTH: u32 = 3840;
@@ -207,21 +206,83 @@ pub(crate) struct AudioChunk {
     pub epoch: u64,
 }
 
+pub(crate) struct LiveConfig {
+    settings: std::sync::Mutex<Settings>,
+    pending: std::sync::Mutex<Option<Settings>>,
+    reannounce: AtomicBool,
+}
+
+impl LiveConfig {
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            settings: std::sync::Mutex::new(settings),
+            pending: std::sync::Mutex::new(None),
+            reannounce: AtomicBool::new(false),
+        }
+    }
+
+    pub fn current(&self) -> Settings {
+        *self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn request(&self, next: Settings) {
+        if let Ok(mut slot) = self.pending.lock() {
+            *slot = Some(next);
+        }
+    }
+
+    pub fn take_pending(&self) -> Option<Settings> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    pub fn commit(&self, next: Settings) {
+        if let Ok(mut s) = self.settings.lock() {
+            *s = next;
+        }
+        self.reannounce.store(true, Ordering::Release);
+    }
+
+    pub fn take_reannounce(&self) -> Option<Settings> {
+        if self.reannounce.swap(false, Ordering::AcqRel) {
+            Some(self.current())
+        } else {
+            None
+        }
+    }
+}
+
 /// The transport's side of one share.
 pub(crate) struct Video {
     pub settings: Settings,
+    pub live: Option<Arc<LiveConfig>>,
     pub frames: tokio::sync::mpsc::Receiver<EncodedFrame>,
     pub ready: Arc<AtomicBool>,
     pub keyframe: Arc<AtomicBool>,
     /// Transport feedback target in bits per second, bounded by the selected quality.
     pub bitrate: Arc<AtomicU32>,
-    /// Interleaved 48 kHz stereo system audio, present only when the share requested it.
+    /// Interleaved 48 kHz stereo system audio, present so audio sharing can toggle live.
     pub audio: Option<tokio::sync::mpsc::Receiver<AudioChunk>>,
     pub audio_epoch: Arc<AtomicU64>,
     /// Why capture ended, set before `frames` closes.
     pub failure: Arc<std::sync::OnceLock<&'static str>>,
     /// The share's statistics, also written by the capture/encode worker.
     pub stats: Arc<Counters>,
+}
+
+impl Video {
+    pub fn current_settings(&self) -> Settings {
+        self.live.as_ref().map_or(self.settings, |l| l.current())
+    }
+
+    pub fn take_reannounce(&self) -> Option<Settings> {
+        self.live.as_ref().and_then(|l| l.take_reannounce())
+    }
 }
 
 /// Monitors first, then windows.
@@ -266,10 +327,20 @@ pub(crate) fn source_size(id: SourceId) -> Result<(u32, u32), &'static str> {
     }
 }
 
+pub(crate) struct ReactiveSource {
+    pub width: u32,
+    pub height: u32,
+    pub idle_bgra: Vec<u8>,
+    pub talking_bgra: Vec<u8>,
+    pub talking: Arc<AtomicBool>,
+    pub interval_ms: Arc<AtomicU32>,
+}
+
 /// The capture/encode worker of one share. Dropping it stops capture.
 pub(crate) struct Worker {
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
+    live: Arc<LiveConfig>,
 }
 
 impl Worker {
@@ -288,19 +359,16 @@ impl Worker {
         let audio_epoch = Arc::new(AtomicU64::new(0));
         let keyframe = Arc::new(AtomicBool::new(true));
         let bitrate = Arc::new(AtomicU32::new(settings.bit_rate()));
+        let live = Arc::new(LiveConfig::new(settings));
         let failure = Arc::new(std::sync::OnceLock::new());
         let stats = preview.stats.clone();
         stats.set_size(settings.width as usize, settings.height as usize);
         // A few frames of slack absorbs send jitter without forcing keyframes on every hiccup.
         let (send, frames) = tokio::sync::mpsc::channel(3);
-        let (audio_send, audio) = if settings.audio {
-            let (send, receive) = tokio::sync::mpsc::channel(4);
-            (Some(send), Some(receive))
-        } else {
-            (None, None)
-        };
+        let (audio_send, audio_rx) = tokio::sync::mpsc::channel(4);
         let shared = Shared {
             settings,
+            live: live.clone(),
             stop: stop.clone(),
             ready: ready.clone(),
             keyframe: keyframe.clone(),
@@ -315,7 +383,7 @@ impl Worker {
             .spawn(move || {
                 // The MFT event poll and capture pacing sleep 1 ms at a time.
                 let _resolution = crate::timer::Resolution::acquire();
-                let result = encode_loop(&shared, &send, audio_send);
+                let result = encode_loop(&shared, &send, Some(audio_send));
                 shared.ready.store(false, Ordering::Release);
                 if let Err(reason) = result {
                     let _ = worker_failure.set(reason);
@@ -328,14 +396,112 @@ impl Worker {
             Self {
                 stop,
                 ready: ready.clone(),
+                live: live.clone(),
             },
             Video {
                 settings,
+                live: Some(live),
                 frames,
                 ready,
                 keyframe,
                 bitrate,
-                audio,
+                audio: Some(audio_rx),
+                audio_epoch,
+                failure,
+                stats,
+            },
+        ))
+    }
+
+    pub fn reconfigure(&self, settings: Settings) -> Result<(), &'static str> {
+        if !settings.valid() {
+            return Err("Screen sharing is unavailable for these settings");
+        }
+        self.live.request(settings);
+        Ok(())
+    }
+
+    /// Start a 2-image reactive virtual camera (idle + talking loop controlled by `source.talking`).
+    pub fn start_reactive(
+        source: ReactiveSource,
+        preview: VideoSink,
+        preview_wanted: Arc<AtomicBool>,
+    ) -> Result<(Self, Video), &'static str> {
+        if !cfg!(target_os = "windows") {
+            return Err("Cameras are available on Windows only");
+        }
+        if source.width < 2
+            || source.height < 2
+            || source.width > MAX_SHARE_WIDTH
+            || source.height > MAX_SHARE_HEIGHT
+            || !source.width.is_multiple_of(2)
+            || !source.height.is_multiple_of(2)
+        {
+            return Err("Reactive camera image dimensions must be even and up to 4K");
+        }
+        let expected = (source.width as usize)
+            .checked_mul(source.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("Reactive camera image size overflow")?;
+        if source.idle_bgra.len() != expected || source.talking_bgra.len() != expected {
+            return Err("Reactive camera images must match dimensions");
+        }
+        let settings = Settings {
+            source: SourceId::Camera(u64::MAX),
+            width: source.width,
+            height: source.height,
+            fps: 15,
+            cursor: false,
+            audio: false,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let audio_epoch = Arc::new(AtomicU64::new(0));
+        let keyframe = Arc::new(AtomicBool::new(true));
+        let bitrate = Arc::new(AtomicU32::new(settings.bit_rate()));
+        let live = Arc::new(LiveConfig::new(settings));
+        let failure = Arc::new(std::sync::OnceLock::new());
+        let stats = preview.stats.clone();
+        stats.set_size(settings.width as usize, settings.height as usize);
+        let (send, frames) = tokio::sync::mpsc::channel(3);
+        let shared = Shared {
+            settings,
+            live: live.clone(),
+            stop: stop.clone(),
+            ready: ready.clone(),
+            keyframe: keyframe.clone(),
+            bitrate: bitrate.clone(),
+            audio_epoch: audio_epoch.clone(),
+            preview,
+            preview_wanted,
+        };
+        let worker_failure = failure.clone();
+        std::thread::Builder::new()
+            .name("rustcord-vcam".into())
+            .spawn(move || {
+                let result = reactive_encode_loop(&shared, &send, source);
+                shared.ready.store(false, Ordering::Release);
+                if let Err(reason) = result {
+                    log::warn!("reactive camera: worker stopped with error: {reason}");
+                    let _ = worker_failure.set(reason);
+                }
+                drop(send);
+            })
+            .map_err(|_| "Could not start reactive virtual camera worker")?;
+        Ok((
+            Self {
+                stop,
+                ready: ready.clone(),
+                live: live.clone(),
+            },
+            Video {
+                settings,
+                live: Some(live),
+                frames,
+                ready,
+                keyframe,
+                bitrate,
+                audio: None,
                 audio_epoch,
                 failure,
                 stats,
@@ -359,6 +525,7 @@ impl Drop for Worker {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 struct Shared {
     settings: Settings,
+    live: Arc<LiveConfig>,
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
@@ -366,6 +533,146 @@ struct Shared {
     audio_epoch: Arc<AtomicU64>,
     preview: VideoSink,
     preview_wanted: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_os = "windows"))]
+fn reactive_encode_loop(
+    _shared: &Shared,
+    _send: &tokio::sync::mpsc::Sender<EncodedFrame>,
+    _source: ReactiveSource,
+) -> Result<(), &'static str> {
+    Err("Cameras are available on Windows only")
+}
+
+#[cfg(target_os = "windows")]
+fn reactive_encode_loop(
+    shared: &Shared,
+    send: &tokio::sync::mpsc::Sender<EncodedFrame>,
+    source: ReactiveSource,
+) -> Result<(), &'static str> {
+    use std::time::{Duration, Instant};
+    let Shared {
+        settings: initial_settings,
+        stop,
+        ready,
+        keyframe,
+        bitrate,
+        preview,
+        preview_wanted,
+        ..
+    } = shared;
+    let settings = *initial_settings;
+    let ReactiveSource { width, height, idle_bgra, talking_bgra, talking, interval_ms } = source;
+    let stride = width as usize * 4;
+    let idle_frame = RawFrame { width, height, stride, data: idle_bgra };
+    let talking_frame = RawFrame { width, height, stride, data: talking_bgra };
+
+    let origin = Instant::now();
+    let mut publisher = Publisher::new(preview.clone());
+    let mut show_talking = false;
+    let mut was_talking = false;
+    let mut last_flip = origin;
+    let mut last_preview_state: Option<bool> = None;
+    let mut last_preview: Option<Instant> = None;
+    let mut encoding: Option<ScreenEncoder> = None;
+    let mut next_frame = origin;
+    let mut last_ts: Option<u32> = None;
+
+    while !stop.load(Ordering::Acquire) && !send.is_closed() {
+        let now = Instant::now();
+        let is_talking = talking.load(Ordering::Acquire);
+        let interval = Duration::from_millis(u64::from(interval_ms.load(Ordering::Acquire).clamp(60, 1000)));
+        let prev_state = show_talking;
+        if !is_talking {
+            show_talking = false;
+            was_talking = false;
+        } else if !was_talking {
+            was_talking = true;
+            show_talking = true;
+            last_flip = now;
+        } else if now.duration_since(last_flip) >= interval {
+            show_talking = !show_talking;
+            last_flip = now;
+        }
+        let state_changed = show_talking != prev_state;
+        let frame = if show_talking { &talking_frame } else { &idle_frame };
+
+        if last_preview_state != Some(show_talking)
+            || (preview_wanted.swap(false, Ordering::AcqRel)
+                && last_preview.is_none_or(|at| now.duration_since(at) >= PREVIEW_INTERVAL))
+        {
+            last_preview_state = Some(show_talking);
+            last_preview = Some(now);
+            let (pw, ph) = preview_size(width as usize, height as usize, PREVIEW_WIDTH);
+            let mut result = Ok(());
+            publisher.publish(pw, ph, |out| {
+                result = downscale_bgra(frame, pw, ph, out);
+            })?;
+            result?;
+        }
+
+        if !ready.load(Ordering::Acquire) {
+            encoding = None;
+            keyframe.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(16));
+            continue;
+        }
+
+        let frame_interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
+        if state_changed || now >= next_frame {
+            next_frame = now + frame_interval;
+            if send.capacity() > 0 {
+                let target = bitrate
+                    .load(Ordering::Acquire)
+                    .clamp(250_000, settings.bit_rate());
+                if encoding.is_none() {
+                    let enc = ScreenEncoder::new(settings, target)?;
+                    log::info!(
+                        "reactive camera: encoder started ({}x{} @ {}fps, {:?})",
+                        settings.width,
+                        settings.height,
+                        settings.fps,
+                        enc.engine()
+                    );
+                    encoding = Some(enc);
+                }
+                let encoder = encoding.as_mut().expect("reactive camera encoder");
+                if encoder.set_bitrate(target)? {
+                    keyframe.store(true, Ordering::Release);
+                }
+                let force_keyframe = keyframe.swap(false, Ordering::AcqRel);
+                let (data, is_keyframe) = encoder.encode(frame, force_keyframe)?;
+                preview.stats.set_engine(encoder.engine());
+                if force_keyframe && (data.is_empty() || !is_keyframe) {
+                    keyframe.store(true, Ordering::Release);
+                }
+                if !data.is_empty() && ready.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                    let raw_ts = (origin.elapsed().as_micros() * 90 / 1000) as u32;
+                    let ts = match last_ts {
+                        Some(prev)
+                            if raw_ts.wrapping_sub(prev) < 90
+                                || raw_ts.wrapping_sub(prev) > 0x8000_0000 =>
+                        {
+                            prev.wrapping_add(90)
+                        }
+                        _ => raw_ts,
+                    };
+                    last_ts = Some(ts);
+                    let pkt = EncodedFrame {
+                        data,
+                        timestamp: ts,
+                        keyframe: is_keyframe,
+                    };
+                    if send.try_send(pkt).is_err() {
+                        preview.stats.dropped(1);
+                        keyframe.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -378,33 +685,28 @@ fn encode_loop(
 }
 
 #[cfg(target_os = "windows")]
-fn encode_loop(
-    shared: &Shared,
-    send: &tokio::sync::mpsc::Sender<EncodedFrame>,
-    audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
-) -> Result<(), &'static str> {
+struct ActiveCapture {
+    _camera: Option<camera::Camera>,
+    _native: Option<capture::Capture>,
+    raw: std::sync::mpsc::Receiver<RawFrame>,
+    recycle_send: std::sync::mpsc::SyncSender<Vec<u8>>,
+    capture_stop: Arc<AtomicBool>,
+    raw_pending: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "windows")]
+fn start_capture(
+    settings: Settings,
+    audio: &Option<tokio::sync::mpsc::Sender<AudioChunk>>,
+    ready: &Arc<AtomicBool>,
+    audio_epoch: &Arc<AtomicU64>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ActiveCapture, &'static str> {
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-    let Shared {
-        settings,
-        stop,
-        ready,
-        keyframe,
-        bitrate,
-        audio_epoch,
-        preview,
-        preview_wanted,
-    } = shared;
-    let settings = *settings;
-    if stop.load(Ordering::Acquire) || send.is_closed() {
-        return Ok(());
-    }
-    let origin = Instant::now();
     let (raw_send, raw) = mpsc::sync_channel(1);
     let (recycle_send, recycle) = mpsc::sync_channel::<Vec<u8>>(2);
     let capture_stop = Arc::new(AtomicBool::new(false));
     let raw_pending = Arc::new(AtomicBool::new(false));
-    // (Kept alive for the loop: dropping either stops its capture.)
     let (_camera, _native) = match settings.source {
         SourceId::Camera(id) => (
             Some(camera::Camera::start(
@@ -415,7 +717,7 @@ fn encode_loop(
                     recycle,
                     stop: capture_stop.clone(),
                     pending: raw_pending.clone(),
-                    cancel: stop.clone(),
+                    cancel: cancel.clone(),
                 },
             )?),
             None,
@@ -427,16 +729,51 @@ fn encode_loop(
                 capture::Outputs {
                     frames: raw_send,
                     recycle,
-                    audio,
+                    audio: if settings.audio { audio.clone() } else { None },
                     stop: capture_stop.clone(),
                     ready: ready.clone(),
                     audio_epoch: audio_epoch.clone(),
                     pending: raw_pending.clone(),
-                    cancel: stop.clone(),
+                    cancel: cancel.clone(),
                 },
             )?),
         ),
     };
+    Ok(ActiveCapture {
+        _camera,
+        _native,
+        raw,
+        recycle_send,
+        capture_stop,
+        raw_pending,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn encode_loop(
+    shared: &Shared,
+    send: &tokio::sync::mpsc::Sender<EncodedFrame>,
+    audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
+) -> Result<(), &'static str> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let Shared {
+        settings: initial_settings,
+        live,
+        stop,
+        ready,
+        keyframe,
+        bitrate,
+        audio_epoch,
+        preview,
+        preview_wanted,
+    } = shared;
+    let mut settings = *initial_settings;
+    if stop.load(Ordering::Acquire) || send.is_closed() {
+        return Ok(());
+    }
+    let origin = Instant::now();
+    let mut cap = start_capture(settings, &audio, ready, audio_epoch, stop)?;
     let mut encoding: Option<ScreenEncoder> = None;
     let mut first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
     let mut next_frame = Instant::now();
@@ -445,16 +782,38 @@ fn encode_loop(
     let mut last_preview: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) && !send.is_closed() {
-        if capture_stop.load(Ordering::Acquire) {
+        if let Some(next) = live.take_pending() {
+            cap.capture_stop.store(true, Ordering::Release);
+            drop(cap);
+            encoding = None;
+            latest_frame = None;
+            match start_capture(next, &audio, ready, audio_epoch, stop) {
+                Ok(new_cap) => {
+                    settings = next;
+                    cap = new_cap;
+                    live.commit(next);
+                    preview.stats.set_size(next.width as usize, next.height as usize);
+                    bitrate.store(next.bit_rate(), Ordering::Release);
+                    audio_epoch.fetch_add(1, Ordering::AcqRel);
+                    keyframe.store(true, Ordering::Release);
+                    first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
+                    next_frame = Instant::now();
+                }
+                Err(_) => {
+                    cap = start_capture(settings, &audio, ready, audio_epoch, stop)?;
+                }
+            }
+        }
+        if cap.capture_stop.load(Ordering::Acquire) {
             return Err(if matches!(settings.source, SourceId::Camera(_)) {
                 "The camera stopped; it may have been unplugged"
             } else {
                 "The selected screen or window stopped sharing"
             });
         }
-        let frame = match raw.recv_timeout(Duration::from_millis(100)) {
+        let frame = match cap.raw.recv_timeout(Duration::from_millis(50)) {
             Ok(frame) => {
-                raw_pending.store(false, Ordering::Release);
+                cap.raw_pending.store(false, Ordering::Release);
                 Some(frame)
             }
             Err(_) if stop.load(Ordering::Acquire) || send.is_closed() => break,
@@ -495,7 +854,7 @@ fn encode_loop(
             frame,
             ready.load(Ordering::Acquire),
             keyframe.load(Ordering::Acquire),
-            &recycle_send,
+            &cap.recycle_send,
         )?;
         // Local capture remains available while alone; only secure media is encoded or queued.
         if !ready.load(Ordering::Acquire) {
@@ -557,7 +916,7 @@ fn encode_loop(
             keyframe.store(true, Ordering::Release);
         }
     }
-    capture_stop.store(true, Ordering::Release);
+    cap.capture_stop.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -612,6 +971,7 @@ impl ScreenEncoder {
             bit_rate: bitrate,
             max_bytes: MAX_ENCODED_BYTES,
             keyframe_interval: settings.fps * KEYFRAME_SECONDS,
+            camera: matches!(settings.source, SourceId::Camera(_)),
         };
         let hardware = crate::settings::video_hardware_acceleration()
             .then(|| hardware::Encoder::new(config).ok())
@@ -765,7 +1125,11 @@ pub(crate) fn encoder(
             bitrate.clamp(250_000, settings.bit_rate()),
         ))
         .max_frame_rate(FrameRate::from_hz(settings.fps as f32))
-        .usage_type(UsageType::ScreenContentRealTime)
+        .usage_type(if matches!(settings.source, SourceId::Camera(_)) {
+            UsageType::CameraVideoRealTime
+        } else {
+            UsageType::ScreenContentRealTime
+        })
         .rate_control_mode(RateControlMode::Bitrate)
         .complexity(Complexity::Low)
         .num_threads(encoder_threads())
@@ -1001,7 +1365,8 @@ mod tests {
         assert_eq!(out, [3, 2, 1, 255, 6, 5, 4, 255]);
         assert_eq!(preview_size(3840, 2160, 640), (640, 360));
         assert_eq!(preview_size(320, 200, 640), (320, 200));
-        assert_eq!(preview_size(2560, 1440, PREVIEW_WIDTH), (1280, 720));
+        assert_eq!(preview_size(2560, 1440, 1280), (1280, 720));
+        assert_eq!(preview_size(2560, 1440, PREVIEW_WIDTH), (PREVIEW_WIDTH, PREVIEW_WIDTH * 9 / 16));
         // A 4:1 reduction averages its taps.
         let wide = RawFrame {
             width: 4,
@@ -1411,5 +1776,106 @@ mod tests {
                 .all(|source| matches!(source.id, SourceId::Window(_))),
             "monitors come first"
         );
+    }
+
+    #[test]
+    fn reactive_camera_validates_buffers_and_starts() {
+        let preview = crate::video_receive::Output::new(|| {});
+        let wanted = Arc::new(AtomicBool::new(false));
+        let bad = Worker::start_reactive(
+            ReactiveSource {
+                width: 63,
+                height: 64,
+                idle_bgra: vec![0; 63 * 64 * 4],
+                talking_bgra: vec![0; 63 * 64 * 4],
+                talking: Arc::new(AtomicBool::new(false)),
+                interval_ms: Arc::new(AtomicU32::new(150)),
+            },
+            preview.clone(),
+            wanted.clone(),
+        );
+        assert!(bad.is_err());
+
+        let mismatch = Worker::start_reactive(
+            ReactiveSource {
+                width: 64,
+                height: 64,
+                idle_bgra: vec![0; 64 * 64 * 4],
+                talking_bgra: vec![0; 10],
+                talking: Arc::new(AtomicBool::new(false)),
+                interval_ms: Arc::new(AtomicU32::new(150)),
+            },
+            preview.clone(),
+            wanted.clone(),
+        );
+        assert!(mismatch.is_err());
+
+        #[cfg(target_os = "windows")]
+        {
+            let ok = Worker::start_reactive(
+                ReactiveSource {
+                    width: 64,
+                    height: 64,
+                    idle_bgra: vec![255; 64 * 64 * 4],
+                    talking_bgra: vec![128; 64 * 64 * 4],
+                    talking: Arc::new(AtomicBool::new(true)),
+                    interval_ms: Arc::new(AtomicU32::new(150)),
+                },
+                preview,
+                wanted,
+            );
+            assert!(ok.is_ok());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reactive_camera_encodes_normalizes_and_decodes_keyframe() {
+        let preview = crate::video_receive::Output::new(|| {});
+        let wanted = Arc::new(AtomicBool::new(false));
+        let (worker, mut video) = Worker::start_reactive(
+            ReactiveSource {
+                width: 1024,
+                height: 560,
+                idle_bgra: vec![200; 1024 * 560 * 4],
+                talking_bgra: vec![100; 1024 * 560 * 4],
+                talking: Arc::new(AtomicBool::new(false)),
+                interval_ms: Arc::new(AtomicU32::new(150)),
+            },
+            preview,
+            wanted,
+        )
+        .unwrap();
+        video.ready.store(true, Ordering::Release);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let frame = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    video.frames.recv(),
+                )
+                .await
+            })
+            .expect("encoded frame within 5s")
+            .expect("worker produced a frame");
+        assert!(frame.keyframe);
+        assert!(!frame.data.is_empty());
+        assert!(crate::video_sps::normalize(&frame.data).is_ok());
+        let mut seq = 1u16;
+        assert!(crate::video::packetize(&frame.data, &mut seq, frame.timestamp, 100).is_ok());
+        let mut decoder = crate::video_decode_windows::Decoder::new(false).unwrap();
+        let mut decoded = false;
+        decoder
+            .decode(&frame.data, true, &mut |planes| {
+                assert_eq!((planes.width, planes.height), (1024, 560));
+                decoded = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(decoded, "decoder delivered the reactive camera keyframe");
+        drop(worker);
     }
 }

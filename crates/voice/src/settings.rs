@@ -7,10 +7,11 @@
 //! worker turn (5 ms). Volumes and processing apply to the next 20 ms frame; a new
 //! microphone reopens only the microphone, a new speaker reopens both directions.
 use crate::Frame;
+pub use crate::denoise::NoiseSuppressionMode;
 use cpal::traits::{DeviceTrait, HostTrait};
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 /// The microphone, speaker, volume and processing choices of Voice & Video.
@@ -25,9 +26,11 @@ pub struct AudioSettings {
     pub input_volume: f32,
     /// Playback gain, `0.0..=2.0` (Discord's Speaker Volume).
     pub output_volume: f32,
-    /// RNNoise noise suppression on the microphone ("Voice Isolation"); off is "Studio":
-    /// the microphone as it is.
+    /// Hybrid WebRTC + neural noise suppression on the microphone ("Voice Isolation"); off is
+    /// "Studio": the microphone as it is.
     pub voice_isolation: bool,
+    /// Aggressiveness of noise suppression when [`AudioSettings::voice_isolation`] is enabled.
+    pub noise_suppression_mode: NoiseSuppressionMode,
     /// Echo cancellation (WebRTC's AEC3): what the speakers play is taken back out of the
     /// microphone, so the others don't hear themselves.
     pub echo_cancellation: bool,
@@ -48,6 +51,7 @@ impl Default for AudioSettings {
             input_volume: 1.0,
             output_volume: 1.0,
             voice_isolation: false,
+            noise_suppression_mode: NoiseSuppressionMode::High,
             echo_cancellation: false,
             automatic_gain_control: false,
             listen_to_mic: false,
@@ -65,6 +69,7 @@ static DEVICE_REVISION: AtomicU64 = AtomicU64::new(0);
 static INPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static ISOLATION: AtomicBool = AtomicBool::new(false);
+static NS_MODE: AtomicU8 = AtomicU8::new(NoiseSuppressionMode::High.to_u8());
 static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(false);
 static GAIN_CONTROL: AtomicBool = AtomicBool::new(false);
 
@@ -87,6 +92,7 @@ pub fn set_audio_settings(settings: &AudioSettings) {
     INPUT_GAIN.store(gain(settings.input_volume, 1.0).to_bits(), Ordering::Release);
     OUTPUT_GAIN.store(gain(settings.output_volume, 2.0).to_bits(), Ordering::Release);
     ISOLATION.store(settings.voice_isolation, Ordering::Release);
+    NS_MODE.store(settings.noise_suppression_mode.to_u8(), Ordering::Release);
     ECHO_CANCELLATION.store(settings.echo_cancellation, Ordering::Release);
     GAIN_CONTROL.store(settings.automatic_gain_control, Ordering::Release);
     LISTEN.store(settings.listen_to_mic, Ordering::Release);
@@ -113,6 +119,7 @@ pub fn audio_settings() -> AudioSettings {
         input_volume: input_gain(),
         output_volume: output_gain(),
         voice_isolation: ISOLATION.load(Ordering::Acquire),
+        noise_suppression_mode: NoiseSuppressionMode::from_u8(NS_MODE.load(Ordering::Acquire)),
         echo_cancellation: ECHO_CANCELLATION.load(Ordering::Acquire),
         automatic_gain_control: GAIN_CONTROL.load(Ordering::Acquire),
         listen_to_mic: listen_to_mic(),
@@ -192,68 +199,90 @@ pub(crate) fn scale(frame: &mut Frame, gain: f32) {
     }
 }
 
-/// Microphone processing before the send gate: echo cancellation (`echo.rs`, about 9 ms of
-/// added latency), automatic gain control, "Voice Isolation" (RNNoise at 48 kHz, two 10 ms
-/// hops per 20 ms frame, about 10 ms of added latency) and the microphone volume. Each stage
-/// only exists while it is on.
+/// Microphone processing before the send gate:
+/// 1. WebRTC APM front-end (`denoise::WebRtcFrontEnd`): 80 Hz high-pass filter, optional
+///    AEC3 echo cancellation (~9 ms), and optional 3-band WebRTC noise suppression.
+/// 2. Neural post-stage (`denoise::NeuralStage`): level-normalized RNNoise + phase-aligned
+///    naturalness blend + neural-VAD smooth soft gate with transient click rejection.
+/// 3. VAD-aware automatic gain control (`agc::Agc`), after noise suppression so background
+///    noise is never boosted or pumped between words.
+/// 4. Microphone volume scaling.
 #[derive(Default)]
 pub(crate) struct Processing {
-    echo: Option<Box<crate::echo::Canceller>>,
+    frontend: Option<crate::denoise::WebRtcFrontEnd>,
+    neural: Option<crate::denoise::NeuralStage>,
     agc: Option<crate::agc::Agc>,
-    denoiser: Option<Box<nnnoiseless::DenoiseState<'static>>>,
 }
 impl Processing {
+    fn active_config() -> (bool, bool, NoiseSuppressionMode) {
+        (
+            ECHO_CANCELLATION.load(Ordering::Acquire),
+            ISOLATION.load(Ordering::Acquire),
+            NoiseSuppressionMode::from_u8(NS_MODE.load(Ordering::Acquire)),
+        )
+    }
+    fn ensure_frontend(
+        frontend: &mut Option<crate::denoise::WebRtcFrontEnd>,
+        aec: bool,
+        ns_level: Option<sonora::config::NoiseSuppressionLevel>,
+    ) -> Option<&mut crate::denoise::WebRtcFrontEnd> {
+        if !aec && ns_level.is_none() {
+            *frontend = None;
+            return None;
+        }
+        if !frontend.as_ref().is_some_and(|f| f.matches(aec, ns_level)) {
+            *frontend = Some(crate::denoise::WebRtcFrontEnd::new(aec, ns_level));
+        }
+        frontend.as_mut()
+    }
     /// 20 ms the speakers played: the echo canceller's reference (ignored while it is off).
     pub fn played(&mut self, frame: &Frame) {
-        if ECHO_CANCELLATION.load(Ordering::Acquire) {
-            self.echo.get_or_insert_default().played(frame);
+        let (aec, iso, mode) = Self::active_config();
+        if aec {
+            let ns_level = iso.then(|| mode.webrtc_ns_level());
+            if let Some(frontend) = Self::ensure_frontend(&mut self.frontend, true, ns_level) {
+                frontend.played(frame);
+            }
         }
     }
     /// New devices: a new echo path and delay for the canceller to learn from scratch.
     pub fn reset_echo(&mut self) {
-        self.echo = None;
+        self.frontend = None;
     }
     /// Processes `frame` in place; returns the automatic gain it was raised by (dB), which
     /// the send gate discounts so the input sensitivity keeps meaning the microphone's level.
     pub fn apply(&mut self, frame: &mut Frame) -> f32 {
-        // First, as in WebRTC: the gain control and denoiser would change the echo path the
-        // canceller learns.
-        if ECHO_CANCELLATION.load(Ordering::Acquire) {
-            self.echo.get_or_insert_default().capture(frame);
-        } else {
-            self.echo = None;
+        let (aec, iso, mode) = Self::active_config();
+        let ns_level = iso.then(|| mode.webrtc_ns_level());
+
+        // Stage 1: WebRTC high-pass filter, optional AEC3, and optional 3-band spectral NS.
+        if let Some(frontend) = Self::ensure_frontend(&mut self.frontend, aec, ns_level) {
+            frontend.capture(frame);
         }
-        // Before noise suppression, which handles soft speech badly.
+
+        // Stage 2: Level-normalized RNNoise + phase-aligned blend + neural-VAD soft gate.
+        let speech_active = if iso
+            && matches!(
+                mode,
+                NoiseSuppressionMode::High | NoiseSuppressionMode::Maximum
+            ) {
+            let neural = self.neural.get_or_insert_default();
+            Some(neural.process(frame, mode))
+        } else {
+            self.neural = None;
+            None
+        };
+
+        // Stage 3: VAD-aware AGC after noise suppression so room noise is never boosted.
         let raised = if GAIN_CONTROL.load(Ordering::Acquire) {
-            self.agc.get_or_insert_default().apply(frame)
+            self.agc
+                .get_or_insert_default()
+                .apply_with_vad(frame, speech_active)
         } else {
             self.agc = None;
             0.0
         };
-        if ISOLATION.load(Ordering::Acquire) {
-            const HOP: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
-            let denoiser = self
-                .denoiser
-                .get_or_insert_with(nnnoiseless::DenoiseState::new);
-            // RNNoise works on 16-bit-scaled samples.
-            let mut input = [0.0f32; HOP];
-            let mut output = [0.0f32; HOP];
-            for hop in frame.chunks_exact_mut(HOP) {
-                for (scaled, sample) in input.iter_mut().zip(hop.iter()) {
-                    *scaled = sample * 32_768.0;
-                }
-                denoiser.process_frame(&mut output, &input);
-                for (sample, denoised) in hop.iter_mut().zip(output.iter()) {
-                    *sample = if denoised.is_finite() {
-                        (denoised / 32_768.0).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                }
-            }
-        } else {
-            self.denoiser = None;
-        }
+
         scale(frame, input_gain());
         raised
     }
@@ -360,6 +389,7 @@ mod tests {
             input_volume: 3.0,
             output_volume: f32::NAN,
             voice_isolation: true,
+            noise_suppression_mode: NoiseSuppressionMode::Maximum,
             echo_cancellation: true,
             automatic_gain_control: true,
             listen_to_mic: true,
@@ -371,6 +401,7 @@ mod tests {
         assert_eq!(now.input_device.as_deref(), Some("wasapi:mic"));
         assert_eq!((now.input_volume, now.output_volume), (1.0, 1.0));
         assert!(now.voice_isolation && now.automatic_gain_control);
+        assert_eq!(now.noise_suppression_mode, NoiseSuppressionMode::Maximum);
         assert!(device_revision() > before);
         // Changing only volumes keeps the device revision (no device reopen).
         let revision = device_revision();
@@ -392,15 +423,18 @@ mod tests {
         processing.apply(&mut frame);
         assert!(frame.iter().all(|s| (*s - 0.2).abs() < 1e-6));
         ISOLATION.store(true, Ordering::Release);
+        NS_MODE.store(NoiseSuppressionMode::High.to_u8(), Ordering::Release);
         let mut noisy: Frame = std::array::from_fn(|i| ((i * 7919) % 200) as f32 / 1000.0 - 0.1);
         for _ in 0..10 {
             processing.apply(&mut noisy);
         }
         assert!(noisy.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
-        assert!(processing.denoiser.is_some());
+        assert!(processing.frontend.is_some());
+        assert!(processing.neural.is_some());
         ISOLATION.store(false, Ordering::Release);
         processing.apply(&mut noisy);
-        assert!(processing.denoiser.is_none(), "Studio frees the denoiser");
+        assert!(processing.frontend.is_none(), "Studio frees the WebRTC front-end");
+        assert!(processing.neural.is_none(), "Studio frees the neural stage");
         INPUT_GAIN.store(1.0f32.to_bits(), Ordering::Release);
     }
 
@@ -412,7 +446,7 @@ mod tests {
         let mut processing = Processing::default();
         // Off: nothing is kept for the speakers' audio, and the echo goes through.
         processing.played(&frame(&far, 0));
-        assert!(processing.echo.is_none());
+        assert!(processing.frontend.is_none());
         ECHO_CANCELLATION.store(true, Ordering::Release);
         let (mut heard, mut cleaned) = (0.0f64, 0.0f64);
         for k in 0..far.len() / 960 {
@@ -427,13 +461,13 @@ mod tests {
         assert!(10.0 * (heard / cleaned).log10() > 25.0, "the echo should be gone after two seconds");
         // A new device starts the canceller over; turning it off frees it.
         processing.reset_echo();
-        assert!(processing.echo.is_none());
+        assert!(processing.frontend.is_none());
         processing.played(&frame(&far, 0));
-        assert!(processing.echo.is_some());
+        assert!(processing.frontend.is_some());
         ECHO_CANCELLATION.store(false, Ordering::Release);
         let mut mic = frame(&echo, 0);
         processing.apply(&mut mic);
-        assert!(processing.echo.is_none());
+        assert!(processing.frontend.is_none());
         assert_eq!(mic, frame(&echo, 0), "off leaves the microphone as it is");
     }
 

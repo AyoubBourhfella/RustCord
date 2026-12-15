@@ -987,6 +987,7 @@ async fn our_camera_is_announced_encrypted_and_sent() {
     };
     let video = crate::screen::Video {
         settings,
+        live: None,
         frames,
         ready: ready.clone(),
         keyframe: Arc::new(AtomicBool::new(true)),
@@ -1029,6 +1030,172 @@ async fn our_camera_is_announced_encrypted_and_sent() {
     assert_eq!(announced["rtx_ssrc"], 61);
     assert_eq!(announced["streams"][0]["active"], true);
     assert_eq!(announced["streams"][0]["max_resolution"]["width"], 64);
+    drop(control_tx);
+    drop(camera_tx);
+    let _ = timeout(Duration::from_secs(5), task).await;
+    feeder.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn camera_falls_back_when_ready_omits_streams() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    fn keyframe(width: usize, height: usize) -> Vec<u8> {
+        use openh264::{
+            OpenH264API,
+            encoder::{Encoder, EncoderConfig, FrameType},
+            formats::YUVSlices,
+        };
+        let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new()).unwrap();
+        let y = vec![90u8; width * height];
+        let u = vec![128u8; width * height / 4];
+        let v = vec![128u8; width * height / 4];
+        encoder.force_intra_frame();
+        let encoded = encoder.encode(&YUVSlices::new((&y, &u, &v), (width, height), (width, width / 2, width / 2))).unwrap();
+        assert!(matches!(encoded.frame_type(), FrameType::IDR));
+        encoded.to_vec()
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let _: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        text(&mut ws, json!({"op":8,"d":{"heartbeat_interval":5000}})).await;
+        // Ready omits `streams` completely; client must fall back to sequential video/rtx SSRCs.
+        text(&mut ws, json!({"op":2,"d":{"ssrc":42,"ip":"127.0.0.1","port":port,"modes":[MODE]}})).await;
+        let mut probe = [0; 4096];
+        let (n, client) = udp.recv_from(&mut probe).await.unwrap();
+        assert_eq!(n, 74);
+        probe[..4].copy_from_slice(&[0, 2, 0, 70]);
+        probe[8..17].copy_from_slice(b"127.0.0.1");
+        probe[72..74].copy_from_slice(&client.port().to_be_bytes());
+        udp.send_to(&probe[..74], client).await.unwrap();
+        let _ = expect_op(&mut ws, 1).await;
+        let delivery = Delivery::new();
+        let mut bob = Dave::new(2, Some(1), 3).unwrap();
+        bob.session.set_external_sender(&delivery.external).unwrap();
+        let mut external = vec![0, 1, 25];
+        external.extend(&delivery.external);
+        ws.send(Message::Binary(external.into())).await.unwrap();
+        text(&mut ws, json!({"op":4,"d":{"mode":MODE,"secret_key":vec![7;32],"dave_protocol_version":1}})).await;
+        text(&mut ws, json!({"op":11,"d":{"user_ids":["1","2"]}})).await;
+        let package = loop {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Binary(bytes) => break bytes,
+                Message::Text(frame) => {
+                    let value: Value = serde_json::from_str(&frame).unwrap();
+                    if value["op"] == 3 {
+                        text(&mut ws, json!({"op":6,"d":{"t":value["d"]["t"]}})).await;
+                    }
+                }
+                _ => panic!("unexpected test client frame"),
+            }
+        };
+        let (commit, welcome) = delivery.add(&mut bob, &package);
+        let mut committed = vec![0, 0];
+        committed.extend(commit);
+        bob.group_changed(29, &committed).unwrap();
+        let mut welcome_frame = vec![0, 2, 30, 0, 0];
+        welcome_frame.extend(welcome);
+        ws.send(Message::Binary(welcome_frame.into())).await.unwrap();
+        let transport = Encryption::new(&[7; 32]);
+        let mut receivers = crate::video_receive::Receivers::default();
+        receivers.announce(1, 43).unwrap();
+        let mut announcement: Option<Value> = None;
+        let mut packet = [0u8; 4096];
+        let mut seen_tx = Some(seen_tx);
+        loop {
+            tokio::select! {
+                event = ws.next() => {
+                    let Some(Ok(event)) = event else { break };
+                    let Message::Text(frame) = event else { continue };
+                    let value: Value = serde_json::from_str(&frame).unwrap();
+                    if value["op"] == 3 {
+                        text(&mut ws, json!({"op":6,"d":{"t":value["d"]["t"]}})).await;
+                    }
+                    if value["op"] == 12 && value["d"]["video_ssrc"] == 43 {
+                        announcement = Some(value["d"].clone());
+                    }
+                }
+                received = udp.recv_from(&mut packet) => {
+                    let (length, _) = received.unwrap();
+                    let Some(rtp) = transport.open(&packet[..length]) else { continue };
+                    if rtp.payload_type != crate::crypto::H264_PAYLOAD_TYPE || rtp.ssrc != 43 {
+                        continue;
+                    }
+                    let announced = announcement.clone().expect("camera media before its announcement");
+                    let Some(picture) = receivers.push_timed(rtp.ssrc, rtp.sequence, rtp.timestamp, rtp.marker, &rtp.payload) else { continue };
+                    let Ok(clear) = bob.session.decrypt(1, davey::MediaType::VIDEO, &picture.data) else { continue };
+                    if let Some(tx) = seen_tx.take() {
+                        let _ = tx.send((announced, crate::video_codec::is_keyframe(&clear)));
+                    }
+                }
+            }
+        }
+    });
+    let (_capture_tx, capture) = std::sync::mpsc::sync_channel(8);
+    let (playback, _playback_rx) = std::sync::mpsc::sync_channel(8);
+    let (control_tx, control_rx) = watch::channel(Controls::default());
+    let (camera_tx, camera_rx) = std::sync::mpsc::channel();
+    let (frames_tx, frames) = tokio::sync::mpsc::channel(3);
+    let ready = Arc::new(AtomicBool::new(false));
+    let settings = crate::screen::Settings {
+        source: crate::screen::SourceId::Camera(1),
+        width: 64,
+        height: 64,
+        fps: 30,
+        cursor: false,
+        audio: false,
+    };
+    let video = crate::screen::Video {
+        settings,
+        live: None,
+        frames,
+        ready: ready.clone(),
+        keyframe: Arc::new(AtomicBool::new(true)),
+        bitrate: Arc::new(AtomicU32::new(settings.bit_rate())),
+        audio: None,
+        audio_epoch: Arc::new(AtomicU64::new(0)),
+        failure: Arc::default(),
+        stats: Arc::default(),
+    };
+    camera_tx.send(Some(video)).unwrap();
+    let feeder = tokio::spawn(async move {
+        let picture = keyframe(64, 64);
+        let mut timestamp = 0u32;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if ready.load(Ordering::Acquire) {
+                timestamp = timestamp.wrapping_add(4_500);
+                if frames_tx.try_send(crate::screen::EncodedFrame { data: picture.clone(), timestamp, keyframe: true }).is_err() && frames_tx.is_closed() {
+                    break;
+                }
+            }
+        }
+    });
+    let task = tokio::spawn(run(
+        local_credentials(3),
+        format!("ws://{address}"),
+        capture,
+        playback,
+        control_rx,
+        |_| {},
+        crate::crypto::Identity::generate(),
+        Arc::default(),
+        camera_rx,
+        Arc::default(),
+        true,
+    ));
+    let (announced, keyframe_arrived) = timeout(Duration::from_secs(15), seen_rx).await.expect("fallback camera picture arrives").unwrap();
+    assert!(keyframe_arrived);
+    assert_eq!(announced["audio_ssrc"], 42);
+    assert_eq!(announced["video_ssrc"], 43);
+    assert_eq!(announced["rtx_ssrc"], 44);
+    assert_eq!(announced["streams"][0]["active"], true);
     drop(control_tx);
     drop(camera_tx);
     let _ = timeout(Duration::from_secs(5), task).await;

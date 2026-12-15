@@ -648,6 +648,7 @@ impl RustCord {
             return;
         }
         let content = self.expand_shortcodes(&text, ch);
+        let content = self.resolve_external_emojis(&content, ch);
         let content = self.resolve_mentions(&content, ch);
         let ts =at.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         self.ctx.data_mut(|d| d.insert_temp(egui::Id::new("sched_label"), schedule_label(&at)));

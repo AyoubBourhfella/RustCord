@@ -3184,6 +3184,7 @@ impl RustCord {
                 }
                 // Discord's "Add Reaction" smiley after the last one, while
                 // the pointer is over the row.
+                let base_row = ui.min_rect();
                 let row_id = egui::Id::new(("reactions_row", m.id.0));
                 let was: Option<Rect> = ui.ctx().data(|d| d.get_temp(row_id));
                 if was.is_some_and(|r| ui.rect_contains_pointer(r.expand(2.0))) && self.context_menu.is_none() && self.can_add_reactions(m.channel_id) {
@@ -3193,8 +3194,7 @@ impl RustCord {
                         actions.push(UiAction::OpenPicker { channel: m.channel_id, msg: m.id, pos: r.right_top() });
                     }
                 }
-                let row = ui.min_rect();
-                ui.ctx().data_mut(|d| d.insert_temp(row_id, Rect::from_min_max(row.min, pos2(row.right() + 30.0, row.bottom()))));
+                ui.ctx().data_mut(|d| d.insert_temp(row_id, Rect::from_min_max(base_row.min, pos2(base_row.right() + 30.0, base_row.bottom()))));
             });
         }
     }
@@ -4184,9 +4184,8 @@ impl RustCord {
             let band = Rect::from_min_max(pos2(composer_frame.left(), band_bottom - 24.0), pos2(composer_frame.right(), band_bottom));
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new(("typing", ch.0)))).with_clip_rect(band);
             // The dots bounce only while the window animates (focused, and
-            // without Reduced Motion): in the background they stand still and
-            // the window stays idle.
-            let animate = super::animating();
+            // without Reduced Motion) and in Normal performance mode.
+            let animate = super::animating() && super::performance_mode() == 0;
             let now = if animate { ui.input(|i| i.time) as f32 } else { 0.0 };
             for k in 0..3 {
                 let phase = ((now * 2.4 - k as f32 * 0.35).rem_euclid(1.4) / 1.4 * std::f32::consts::TAU).sin().max(0.0);

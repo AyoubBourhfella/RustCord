@@ -298,10 +298,10 @@ pub mod idle {
 
     /// Idle this long in the background (another window in front,
     /// minimised, in the tray) / in front but untouched.
-    const BACKGROUND_SECS: u64 = 60;
+    const BACKGROUND_SECS: u64 = 20;
     const FOREGROUND_SECS: u64 = 300;
     /// While still idle, again only after it has grown this much since.
-    const REGROW_MB: u64 = 64;
+    const REGROW_MB: u64 = 32;
     const REGROW_SECS: u64 = 300;
     /// In a call: the first release this long after it started (joining and
     /// the first decoded pictures have settled by then), and again after a
@@ -309,7 +309,7 @@ pub mod idle {
     /// 100 MB in use; what comes back beyond that is mostly pages something
     /// else read in (a virus scanner sweeps the whole process, ~200 MB at
     /// once), which nothing in RustCord touches again.
-    const CALL_SETTLE_SECS: u64 = 60;
+    const CALL_SETTLE_SECS: u64 = 30;
     const CALL_REGROW_SECS: u64 = 60;
 
     static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
@@ -370,13 +370,14 @@ pub mod idle {
     fn call_releases_settle_then_wait_for_regrowth() {
         let mut call = CallReleases::default();
         assert!(!call.due(100, 200), "not while joining");
-        assert!(!call.due(150, 200));
-        assert!(call.due(160, 200), "a minute in");
-        call.released(160);
-        assert!(!call.due(170, 90), "settles at 90 MB");
-        assert!(!call.due(300, 140), "50 MB regrowth is not enough");
-        assert!(!call.due(210, 160), "nor before a minute has passed");
-        assert!(call.due(220, 160));
+        assert!(!call.due(100 + CALL_SETTLE_SECS - 1, 200));
+        let first = 100 + CALL_SETTLE_SECS;
+        assert!(call.due(first, 200), "after settle interval");
+        call.released(first);
+        assert!(!call.due(first + 10, 90), "settles at 90 MB");
+        assert!(!call.due(first + 140, 90 + REGROW_MB - 1), "below regrowth threshold is not enough");
+        assert!(!call.due(first + CALL_REGROW_SECS - 1, 90 + REGROW_MB), "nor before regrow cooldown has passed");
+        assert!(call.due(first + CALL_REGROW_SECS, 90 + REGROW_MB));
     }
 
     /// Start watching (once, at start-up).
@@ -466,6 +467,28 @@ pub fn process_tree() -> Vec<ProcessInfo> {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Vec::new()
+    }
+}
+
+/// Snapshot of overall system CPU/RAM and RustCord's own memory footprint.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemStats {
+    pub cpu_percent: f32,
+    pub ram_percent: u32,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub app_ram_mb: u64,
+}
+
+/// Sample host CPU%, RAM%, and RustCord's own working set (O(1), safe to poll ~1 Hz).
+pub fn sample_system_stats() -> SystemStats {
+    #[cfg(windows)]
+    {
+        win_mem::sample_system_stats()
+    }
+    #[cfg(not(windows))]
+    {
+        SystemStats::default()
     }
 }
 
@@ -714,11 +737,97 @@ mod win_mem {
         pub pagefile: usize,
         pub peak_pagefile: usize,
     }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn as_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_ext_virtual: u64,
+    }
+
+    impl Default for MemoryStatusEx {
+        fn default() -> Self {
+            Self {
+                dw_length: std::mem::size_of::<Self>() as u32,
+                dw_memory_load: 0,
+                ull_total_phys: 0,
+                ull_avail_phys: 0,
+                ull_total_page_file: 0,
+                ull_avail_page_file: 0,
+                ull_total_virtual: 0,
+                ull_avail_virtual: 0,
+                ull_avail_ext_virtual: 0,
+            }
+        }
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         pub fn GetCurrentProcess() -> isize;
         pub fn SetProcessWorkingSetSize(process: isize, min: usize, max: usize) -> i32;
         pub fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+    }
+
+    pub fn sample_system_stats() -> super::SystemStats {
+        use std::sync::{Mutex, OnceLock};
+        static PREV_CPU: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
+        let mut out = super::SystemStats::default();
+        let (mut idle_ft, mut kernel_ft, mut user_ft) = (FileTime::default(), FileTime::default(), FileTime::default());
+        // SAFETY: all out-pointers point to stack locals of exact Win32 ABI layout.
+        unsafe {
+            if GetSystemTimes(&mut idle_ft, &mut kernel_ft, &mut user_ft) != 0 {
+                let (idle, kernel, user) = (idle_ft.as_u64(), kernel_ft.as_u64(), user_ft.as_u64());
+                let cell = PREV_CPU.get_or_init(|| Mutex::new(None));
+                if let Ok(mut prev) = cell.lock() {
+                    if let Some((pi, pk, pu)) = *prev {
+                        let di = idle.saturating_sub(pi);
+                        let dk = kernel.saturating_sub(pk);
+                        let du = user.saturating_sub(pu);
+                        let total = dk.saturating_add(du);
+                        if total > 0 {
+                            let busy = total.saturating_sub(di);
+                            out.cpu_percent = ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                        }
+                    }
+                    *prev = Some((idle, kernel, user));
+                }
+            }
+            let mut mem = MemoryStatusEx::default();
+            if GlobalMemoryStatusEx(&mut mem) != 0 && mem.ull_total_phys > 0 {
+                let used = mem.ull_total_phys.saturating_sub(mem.ull_avail_phys);
+                let gib = (1024.0 * 1024.0 * 1024.0) as f32;
+                out.ram_percent = mem.dw_memory_load.min(100);
+                out.ram_used_gb = used as f32 / gib;
+                out.ram_total_gb = mem.ull_total_phys as f32 / gib;
+            }
+            let mut c = CountersEx::default();
+            c.base.cb = std::mem::size_of::<CountersEx>() as u32;
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut CountersEx as *mut Counters, c.base.cb) != 0 {
+                out.app_ram_mb = (c.base.working_set as u64) / (1024 * 1024);
+            }
+        }
+        out
     }
 }
 
@@ -756,5 +865,370 @@ pub fn tune_allocator() {
     unsafe {
         libmimalloc_sys::mi_option_set(PAGE_COMMIT_ON_DEMAND as _, 1);
         libmimalloc_sys::mi_option_set(PURGE_DELAY as _, 100);
+    }
+}
+
+/// Optional periodic resource-usage logger (Settings → System → Log Resource Usage).
+/// Records CPU %, RAM, FPS, GPU renderer, child processes, active voice/video/music
+/// subsystems, and top repaint causes every 5 seconds to `<config>/resource-usage.log`.
+pub mod resource_log {
+    use std::collections::HashMap;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    const MAX_REPAINT_SITES: usize = 64;
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Clone, Default)]
+    struct GpuInfo {
+        vendor: String,
+        renderer: String,
+        version: String,
+        software: bool,
+    }
+
+    pub struct FrameSample {
+        pub frame_ms: f64,
+        pub focused: bool,
+        pub minimized: bool,
+        pub hidden: bool,
+        pub perf_mode: u8,
+        pub voice: bool,
+        pub voice_iso: bool,
+        pub voice_aec: bool,
+        pub voice_agc: bool,
+        pub go_live: bool,
+        pub watching: usize,
+        pub camera: bool,
+        pub hw_video: bool,
+        pub overlay: bool,
+        pub music: bool,
+    }
+
+    struct LoggerState {
+        started: Option<Instant>,
+        last_flush: Option<Instant>,
+        frames: u32,
+        sum_frame_ms: f64,
+        max_frame_ms: f64,
+        causes: HashMap<(&'static str, u32), u32>,
+        prev_proc_cpu: HashMap<u32, f64>,
+        rotated: bool,
+        wrote_header: bool,
+    }
+
+    impl Default for LoggerState {
+        fn default() -> Self {
+            Self {
+                started: None,
+                last_flush: None,
+                frames: 0,
+                sum_frame_ms: 0.0,
+                max_frame_ms: 0.0,
+                causes: HashMap::new(),
+                prev_proc_cpu: HashMap::new(),
+                rotated: false,
+                wrote_header: false,
+            }
+        }
+    }
+
+    static GPU_INFO: OnceLock<Mutex<GpuInfo>> = OnceLock::new();
+    static STATE: OnceLock<Mutex<LoggerState>> = OnceLock::new();
+
+    pub fn is_enabled() -> bool {
+        ENABLED.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enabled(on: bool) {
+        let was = ENABLED.swap(on, Ordering::Relaxed);
+        if on && !was {
+            let cell = STATE.get_or_init(|| Mutex::new(LoggerState::default()));
+            if let Ok(mut st) = cell.lock() {
+                let now = Instant::now();
+                st.started.get_or_insert(now);
+                st.last_flush = Some(now);
+                st.frames = 0;
+                st.sum_frame_ms = 0.0;
+                st.max_frame_ms = 0.0;
+                st.causes.clear();
+                st.prev_proc_cpu.clear();
+                for p in super::process_tree() {
+                    st.prev_proc_cpu.insert(p.pid, p.cpu_seconds);
+                }
+                write_header(&mut st);
+            }
+            log::info!("resource_log: enabled ({})", log_path().map_or_else(|| "unavailable".into(), |p| p.display().to_string()));
+        } else if !on && was {
+            log::info!("resource_log: disabled");
+        }
+    }
+
+    pub fn set_gpu_info(vendor: String, renderer: String, version: String) {
+        let software = is_software_renderer(&vendor, &renderer);
+        let info = GpuInfo { vendor, renderer, version, software };
+        let cell = GPU_INFO.get_or_init(|| Mutex::new(GpuInfo::default()));
+        if let Ok(mut g) = cell.lock() {
+            *g = info;
+        }
+    }
+
+    pub fn log_path() -> Option<PathBuf> {
+        let d = directories::ProjectDirs::from("dev", "RustCord", "RustCord")?.config_dir().to_path_buf();
+        let name = if std::env::var_os("RUSTCORD_KEEP_OTHERS").is_some() {
+            "resource-usage-test.log"
+        } else {
+            "resource-usage.log"
+        };
+        Some(d.join(name))
+    }
+
+    pub fn is_software_renderer(vendor: &str, renderer: &str) -> bool {
+        let v = vendor.to_ascii_lowercase();
+        let r = renderer.to_ascii_lowercase();
+        r.contains("microsoft basic render")
+            || r.contains("gdi generic")
+            || r.contains("llvmpipe")
+            || r.contains("softpipe")
+            || r.contains("swiftshader")
+            || (v.contains("microsoft") && r.contains("gdi"))
+    }
+
+    /// Computes `(normalized_task_mgr_pct, single_core_pct)` from a CPU-seconds delta.
+    pub fn calc_cpu_percent(delta_cpu_secs: f64, wall_secs: f64, logical_cores: usize) -> (f64, f64) {
+        if delta_cpu_secs <= 0.0 || wall_secs <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let cores = logical_cores.max(1) as f64;
+        let single_core = ((delta_cpu_secs / wall_secs) * 100.0).clamp(0.0, cores * 100.0);
+        let task_mgr = (single_core / cores).clamp(0.0, 100.0);
+        (task_mgr, single_core)
+    }
+
+    fn append_line(st: &mut LoggerState, line: &str) {
+        let Some(path) = log_path() else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let prev_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| format!("{s}-previous.log"))
+            .unwrap_or_else(|| "resource-usage-previous.log".into());
+        let prev_path = path.with_file_name(prev_name);
+
+        if !st.rotated {
+            st.rotated = true;
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+                let _ = std::fs::remove_file(&prev_path);
+                let _ = std::fs::rename(&path, &prev_path);
+            }
+        } else if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_LOG_BYTES) {
+            let _ = std::fs::remove_file(&prev_path);
+            let _ = std::fs::rename(&path, &prev_path);
+            st.wrote_header = false;
+        }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn write_header(st: &mut LoggerState) {
+        if st.wrote_header {
+            return;
+        }
+        st.wrote_header = true;
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let gpu = GPU_INFO.get().and_then(|g| g.lock().ok().map(|v| v.clone())).unwrap_or_default();
+        let sw_note = if gpu.software { " [SOFTWARE RENDERER DETECTED!]" } else { "" };
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let header = format!(
+            "=== RustCord {} resource log started at {ts} | pid={} cores={} | GL vendor=\"{}\" renderer=\"{}\" version=\"{}\"{} ===",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            cores,
+            gpu.vendor,
+            gpu.renderer,
+            gpu.version,
+            sw_note
+        );
+        append_line(st, &header);
+    }
+
+    pub fn record_frame(sample: FrameSample, ctx: &eframe::egui::Context) {
+        if !is_enabled() {
+            return;
+        }
+        let cell = STATE.get_or_init(|| Mutex::new(LoggerState::default()));
+        let Ok(mut st) = cell.lock() else { return };
+
+        let now = Instant::now();
+        st.started.get_or_insert(now);
+        let last = *st.last_flush.get_or_insert(now);
+        st.frames = st.frames.saturating_add(1);
+        st.sum_frame_ms += sample.frame_ms;
+        if sample.frame_ms > st.max_frame_ms {
+            st.max_frame_ms = sample.frame_ms;
+        }
+
+        for c in ctx.repaint_causes() {
+            let short = c.file.rsplit(['/', '\\']).next().unwrap_or(c.file);
+            let key = (short, c.line);
+            if st.causes.contains_key(&key) || st.causes.len() < MAX_REPAINT_SITES {
+                *st.causes.entry(key).or_insert(0) += 1;
+            }
+        }
+
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < SAMPLE_INTERVAL {
+            return;
+        }
+        if !st.wrote_header {
+            write_header(&mut st);
+        }
+
+        let wall_secs = elapsed.as_secs_f64().max(0.001);
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let tree = super::process_tree();
+        let sys = super::sample_system_stats();
+        let me = tree.first();
+        let my_pid = std::process::id();
+
+        let my_cpu_secs = me.map_or(0.0, |p| p.cpu_seconds);
+        let prev_my_cpu = st.prev_proc_cpu.get(&my_pid).copied().unwrap_or(my_cpu_secs);
+        let (proc_cpu, core_cpu) = calc_cpu_percent(my_cpu_secs - prev_my_cpu, wall_secs, cores);
+
+        let mut children_summary = Vec::new();
+        for p in tree.iter().skip(1) {
+            let prev = st.prev_proc_cpu.get(&p.pid).copied().unwrap_or(p.cpu_seconds);
+            let (c_cpu, _) = calc_cpu_percent(p.cpu_seconds - prev, wall_secs, cores);
+            let ram_mb = p.private_working_set.unwrap_or(p.working_set) / (1024 * 1024);
+            children_summary.push(format!("{}(pid={} cpu={:.1}% ram={}MB)", p.name, p.pid, c_cpu, ram_mb));
+        }
+
+        st.prev_proc_cpu.clear();
+        for p in &tree {
+            st.prev_proc_cpu.insert(p.pid, p.cpu_seconds);
+        }
+
+        let ws_mb = me.map_or(0, |p| p.working_set / (1024 * 1024));
+        let priv_mb = me.and_then(|p| p.private_working_set).map(|b| b / (1024 * 1024));
+        let peak_mb = me.map_or(0, |p| p.peak_working_set / (1024 * 1024));
+        let threads = me.map_or(0, |p| p.threads);
+        let handles = me.map_or(0, |p| p.handles);
+
+        let fps = f64::from(st.frames) / wall_secs;
+        let avg_ms = if st.frames > 0 { st.sum_frame_ms / f64::from(st.frames) } else { 0.0 };
+        let max_ms = st.max_frame_ms;
+
+        let win_state = if sample.hidden {
+            "tray"
+        } else if sample.minimized {
+            "min"
+        } else if sample.focused {
+            "focus"
+        } else {
+            "unfocus"
+        };
+        let perf_label = match sample.perf_mode {
+            1 => "Eco",
+            2 => "Ultra",
+            _ => "Normal",
+        };
+        let gpu_sw = GPU_INFO.get().and_then(|g| g.lock().ok().map(|v| v.software)).unwrap_or(false);
+
+        let mut flags = Vec::new();
+        if sample.voice {
+            flags.push(format!(
+                "voice(iso={} aec={} agc={})",
+                u8::from(sample.voice_iso),
+                u8::from(sample.voice_aec),
+                u8::from(sample.voice_agc)
+            ));
+        }
+        if sample.go_live {
+            flags.push(format!("golive(hw={})", u8::from(sample.hw_video)));
+        }
+        if sample.watching > 0 {
+            flags.push(format!("watch={}(hw={})", sample.watching, u8::from(sample.hw_video)));
+        }
+        if sample.camera {
+            flags.push("cam".into());
+        }
+        if sample.overlay {
+            flags.push("overlay".into());
+        }
+        if sample.music {
+            flags.push("music".into());
+        }
+        if gpu_sw {
+            flags.push("SW_GL!".into());
+        }
+
+        let mut causes: Vec<_> = st.causes.drain().collect();
+        causes.sort_by(|a, b| b.1.cmp(&a.1));
+        let top_causes: Vec<String> = causes
+            .into_iter()
+            .take(3)
+            .map(|((f, l), n)| format!("{f}:{l}({n})"))
+            .collect();
+
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        let priv_str = priv_mb.map_or_else(|| "?".into(), |m| m.to_string());
+        let children_str = if children_summary.is_empty() {
+            String::new()
+        } else {
+            format!(" | children=[{}]", children_summary.join(", "))
+        };
+        let causes_str = if top_causes.is_empty() {
+            String::new()
+        } else {
+            format!(" | repaints=[{}]", top_causes.join(", "))
+        };
+        let active_str = if flags.is_empty() {
+            "idle".into()
+        } else {
+            flags.join(",")
+        };
+
+        let line = format!(
+            "{ts} | proc_cpu={proc_cpu:.1}% (1core={core_cpu:.1}%) sys_cpu={:.1}% | ram_ws={ws_mb}MB priv={priv_str}MB peak={peak_mb}MB sys_ram={}% | thr={threads} hdl={handles} | fps={fps:.1} frame={avg_ms:.2}ms(max {max_ms:.2}ms) | win={win_state} perf={perf_label} | active=[{active_str}]{children_str}{causes_str}",
+            sys.cpu_percent, sys.ram_percent
+        );
+        append_line(&mut st, &line);
+
+        st.last_flush = Some(now);
+        st.frames = 0;
+        st.sum_frame_ms = 0.0;
+        st.max_frame_ms = 0.0;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{calc_cpu_percent, is_software_renderer};
+
+        #[test]
+        fn cpu_percent_scales_by_logical_cores() {
+            // 2.5 seconds of CPU time across 5.0 wall seconds on an 8-core machine = 50% of 1 core, 6.25% total.
+            let (task_mgr, single_core) = calc_cpu_percent(2.5, 5.0, 8);
+            assert!((single_core - 50.0).abs() < 0.01);
+            assert!((task_mgr - 6.25).abs() < 0.01);
+            assert_eq!(calc_cpu_percent(-1.0, 5.0, 8), (0.0, 0.0));
+        }
+
+        #[test]
+        fn detects_software_gl_renderers() {
+            assert!(is_software_renderer("Microsoft Corporation", "GDI Generic"));
+            assert!(is_software_renderer("Microsoft Corporation", "Microsoft Basic Render Driver"));
+            assert!(is_software_renderer("Mesa", "llvmpipe (LLVM 15.0.0, 256 bits)"));
+            assert!(!is_software_renderer("NVIDIA Corporation", "NVIDIA GeForce RTX 3060/PCIe/SSE2"));
+        }
     }
 }

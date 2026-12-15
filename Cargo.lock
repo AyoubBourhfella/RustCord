@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "discord"
-version = "0.4.40"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5364,7 +5364,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rencord"
-version = "0.4.40"
+version = "2.1.0"
 dependencies = [
  "discord",
  "log",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "rustcord"
-version = "0.4.40"
+version = "2.1.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -5552,6 +5552,7 @@ dependencies = [
  "directories",
  "discord",
  "eframe",
+ "egui-winit",
  "egui_extras",
  "embed-resource",
  "env_logger",
@@ -5590,7 +5591,7 @@ dependencies = [
 
 [[package]]
 name = "rustcord-setup"
-version = "0.4.40"
+version = "2.1.0"
 dependencies = [
  "embed-resource",
  "flate2",

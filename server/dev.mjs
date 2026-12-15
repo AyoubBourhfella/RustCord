@@ -13,7 +13,16 @@ const port = Number(process.env.PORT) || 8787;
 
 createServer(async (req, res) => {
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > 8192) {
+      res.writeHead(413, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "too long" }));
+      return;
+    }
+    chunks.push(chunk);
+  }
   const body = Buffer.concat(chunks);
   const request = new Request(`http://127.0.0.1:${port}${req.url}`, {
     method: req.method,

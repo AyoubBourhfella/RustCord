@@ -38,6 +38,8 @@ mod sidebar;
 mod typing_fx;
 pub mod voice_menu;
 pub mod soundboard;
+pub mod stream_overlay;
+pub mod music_player;
 pub mod badges;
 pub mod invite;
 mod store;
@@ -144,21 +146,31 @@ impl RustCord {
                 let mut open_inbox = None;
                 if main {
                     x -= 8.0;
-                    for (glyph, tip, which) in [(icon::HELP, "Help", 0), (icon::INBOX, "Inbox", 1)] {
+                    for (glyph, tip, which) in [(icon::HELP, "Help", 0), (icon::INBOX, "Inbox", 1), (music_player::MUSIC_ICON, "Music Player — YouTube & Local Audio", 2)] {
                         let r = Rect::from_center_size(pos2(x - 14.0, bar.center().y), vec2(28.0, 24.0));
                         x -= 32.0;
                         let b = ui.interact(r, egui::Id::new(("title_tool", which)), Sense::click());
-                        let active = which == 1 && self.inbox.is_some();
+                        let active = (which == 1 && self.inbox.is_some()) || (which == 2 && self.music.popout_open);
+                        let playing_music = which == 2 && self.music.is_playing();
                         if b.hovered() || active {
                             ui.painter().rect_filled(r, 4.0, t.bg_hover);
                         }
-                        let c = if b.hovered() || active { t.header_primary } else { t.interactive_normal };
+                        let c = if playing_music {
+                            Color32::from_rgb(0x23, 0xa5, 0x5a)
+                        } else if b.hovered() || active {
+                            t.header_primary
+                        } else {
+                            t.interactive_normal
+                        };
                         ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, icon_font(15.0), c);
                         if b.on_hover_text(tip).clicked() {
                             if which == 0 {
                                 ctx.open_url(egui::OpenUrl::new_tab("https://support.discord.com"));
-                            } else {
+                            } else if which == 1 {
                                 open_inbox = Some(pos2(r.right(), bar.bottom() + 4.0));
+                            } else {
+                                self.music.popout_open = !self.music.popout_open;
+                                self.music.popout_opened_frame = ctx.cumulative_pass_nr();
                             }
                         }
                     }
@@ -282,6 +294,23 @@ impl RustCord {
 
     pub fn main_ui(&mut self, ctx: &egui::Context) {
         let t = self.theme.clone();
+        if self.prefs.streamer_mode {
+            TopBottomPanel::top("streamer_mode_banner")
+                .exact_height(28.0)
+                .show_separator_line(false)
+                .frame(Frame::none().fill(Color32::from_rgb(0x58, 0x35, 0x99)).inner_margin(Margin::symmetric(12.0, 4.0)))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Streamer Mode Enabled — notifications & personal details are hidden").size(12.5).strong().color(Color32::WHITE));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new("Disable").size(11.5).strong().color(Color32::from_rgb(0x58, 0x35, 0x99))).fill(Color32::WHITE).rounding(4.0)).clicked() {
+                                self.prefs.streamer_mode = false;
+                                self.save_prefs();
+                            }
+                        });
+                    });
+                });
+        }
         let start = std::time::Instant::now();
         let themed = t.gradient.is_some();
         let fill = |c: Color32| if themed { Color32::TRANSPARENT } else { c };
@@ -391,6 +420,8 @@ impl RustCord {
         self.floating_user_panel(ctx, sidebar.response.rect.right());
         self.voice_menu_ui(ctx);
         self.soundboard_ui(ctx);
+        self.music_popout_ui(ctx);
+        self.stream_overlay_ui(ctx);
         self.pins_popout(ctx);
         self.stranger_confirm_ui(ctx);
         self.update_confirm_ui(ctx);
@@ -502,7 +533,7 @@ impl RustCord {
     /// the 56 px account row inside a 1 px border, plus "Voice Connected" in a call.
     pub fn user_panel_height(&self) -> f32 {
         let voice = if self.voice.is_some() { 88.0 } else { 0.0 };
-        58.0 + voice + self.spotify_panel_height()
+        58.0 + voice + self.spotify_panel_height() + self.music_panel_height()
     }
 
     /// Space the server and channel lists stop short of the window's bottom:
@@ -535,15 +566,21 @@ impl RustCord {
                 }
                 ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0_f32, t.border_subtle));
                 let account = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 58.0), rect.max);
-                // Top down: the Spotify controller, the call, your account.
+                // Top down: built-in music player, the Spotify controller, the call, your account.
+                let music_h = self.music_panel_height();
+                if music_h > 0.0 {
+                    let area = Rect::from_min_size(rect.min, vec2(rect.width(), music_h));
+                    self.music_panel_ui(ui, area, &t);
+                    ui.painter().hline(rect.x_range(), area.bottom(), Stroke::new(1.0_f32, t.border_subtle));
+                }
                 let spotify_h = self.spotify_panel_height();
                 if spotify_h > 0.0 {
-                    let area = Rect::from_min_size(rect.min, vec2(rect.width(), spotify_h));
+                    let area = Rect::from_min_size(pos2(rect.left(), rect.top() + music_h), vec2(rect.width(), spotify_h));
                     self.spotify_panel_ui(ui, area, &t);
                     ui.painter().hline(rect.x_range(), area.bottom(), Stroke::new(1.0_f32, t.border_subtle));
                 }
                 if in_voice {
-                    let top = Rect::from_min_max(pos2(rect.left() + 6.0, rect.top() + spotify_h + 6.0), pos2(rect.right() - 6.0, account.top()));
+                    let top = Rect::from_min_max(pos2(rect.left() + 6.0, rect.top() + music_h + spotify_h + 6.0), pos2(rect.right() - 6.0, account.top()));
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(top).layout(egui::Layout::top_down(egui::Align::Min)));
                     self.voice_panel(&mut child, &t);
                     ui.painter().hline(rect.x_range(), account.top(), Stroke::new(1.0_f32, t.border_subtle));
@@ -648,7 +685,16 @@ pub fn set_animating(on: bool) {
 }
 
 pub fn animating() -> bool {
-    ANIMATE.load(std::sync::atomic::Ordering::Relaxed) && !REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+    performance_mode() < 2
+        && ANIMATE.load(std::sync::atomic::Ordering::Relaxed)
+        && !REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Performance mode: 0 = Normal, 1 = Eco, 2 = Ultra.
+pub static PERF_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn performance_mode() -> u8 {
+    PERF_MODE.load(std::sync::atomic::Ordering::Relaxed).min(2)
 }
 
 /// Settings → Accessibility → Reduced motion: nothing animates.
@@ -659,7 +705,12 @@ pub static ANIMATE_EMOJI: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 pub static STICKER_ANIM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub fn sticker_animation() -> u8 {
-    STICKER_ANIM.load(std::sync::atomic::Ordering::Relaxed)
+    let raw = STICKER_ANIM.load(std::sync::atomic::Ordering::Relaxed);
+    match performance_mode() {
+        0 => raw,
+        1 => if raw == 0 { 1 } else { raw },
+        _ => 2,
+    }
 }
 /// Settings → Language & Time → 24-hour clock.
 pub static HOUR24: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -809,8 +860,9 @@ fn gradient_texture(ctx: &egui::Context, g: &crate::style::Gradient) -> egui::Te
     h.hash(&mut hasher);
     let key = hasher.finish();
     let id = egui::Id::new("theme_gradient_texture");
-    if let Some((k, tex)) = ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id)) {
-        if k == key {
+    let existing = ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id));
+    if let Some((k, tex)) = &existing {
+        if *k == key {
             return tex.id();
         }
     }
@@ -823,7 +875,12 @@ fn gradient_texture(ctx: &egui::Context, g: &crate::style::Gradient) -> egui::Te
         }
     }
     let image = egui::ColorImage { size: [w, h], pixels };
-    let tex = ctx.load_texture("theme-gradient", image, egui::TextureOptions::LINEAR);
+    let tex = if let Some((_, mut prev)) = existing {
+        prev.set(image, egui::TextureOptions::LINEAR);
+        prev
+    } else {
+        ctx.load_texture("theme-gradient", image, egui::TextureOptions::LINEAR)
+    };
     let tid = tex.id();
     ctx.data_mut(|d| d.insert_temp(id, (key, tex)));
     tid
@@ -864,6 +921,9 @@ pub fn paint_theme_overlay(ctx: &egui::Context, painter: &egui::Painter, rect: R
 
 /// The theme's gradient under `rect` with `overlay` laid over it.
 fn theme_overlay_shapes(ctx: &egui::Context, rect: Rect, rounding: f32, overlay: Color32, t: &crate::style::Theme) -> Option<Vec<egui::Shape>> {
+    if performance_mode() >= 2 {
+        return None;
+    }
     let g = t.gradient.as_ref().filter(|g| !g.stops.is_empty())?;
     let tex = gradient_texture(ctx, g);
     let screen = ctx.screen_rect();
@@ -938,7 +998,7 @@ pub fn emoji_image(id: Option<discord::model::Id>, name: Option<&str>, animated:
 
 /// Custom emoji image, animated when it is.
 pub fn emoji_img(id: discord::model::Id, animated: bool, size: u32) -> String {
-    let animated = animated && ANIMATE_EMOJI.load(std::sync::atomic::Ordering::Relaxed);
+    let animated = animated && performance_mode() == 0 && ANIMATE_EMOJI.load(std::sync::atomic::Ordering::Relaxed);
     anim(&discord::model::emoji_url(id, animated, size))
 }
 

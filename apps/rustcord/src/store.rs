@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-pub const MAX_MESSAGES_PER_CHANNEL: usize = 300;
+pub const MAX_MESSAGES_PER_CHANNEL: usize = 200;
 
 /// The first possible message id of today (local midnight): messages from
 /// today are never trimmed from memory, and opening a channel loads back
@@ -24,7 +24,7 @@ pub fn today_start_id() -> Id {
 }
 /// Channels whose messages stay in memory at once (least recently viewed
 /// go first; their newest page is still on disk, see `cache`).
-pub const MAX_LOADED_CHANNELS: usize = 40;
+pub const MAX_LOADED_CHANNELS: usize = 16;
 const TYPING_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -299,7 +299,7 @@ fn parse_presence(v: &Value) -> Option<(Id, Presence)> {
                 .filter_map(|x| match Activity::deserialize(x) {
                     Ok(a) => Some(a),
                     Err(e) => {
-                        log::debug!("skipped activity ({e}): {x}");
+                        log::debug!("skipped malformed activity ({e})");
                         None
                     }
                 })
@@ -1596,6 +1596,25 @@ impl Store {
             .collect();
         victims.sort();
         for (_, id) in victims.into_iter().take(self.messages.len() - MAX_LOADED_CHANNELS) {
+            self.messages.remove(&id);
+        }
+    }
+
+    /// Evict least-recently-viewed channel message caches down to `limit` while idle/minimized.
+    pub fn trim_idle_channels(&mut self, keep_channel: Option<Id>, limit: usize) {
+        if self.messages.len() <= limit {
+            return;
+        }
+        let now = Instant::now();
+        let preserve = |m: &Message| m.meta.pending || m.meta.failed || m.meta.deleted || !m.meta.edit_history.is_empty();
+        let mut victims: Vec<(Instant, Id)> = self
+            .messages
+            .iter()
+            .filter(|(id, cm)| Some(**id) != keep_channel && !cm.loading && !cm.list.iter().any(preserve))
+            .map(|(id, cm)| (cm.viewed.unwrap_or(now), *id))
+            .collect();
+        victims.sort();
+        for (_, id) in victims.into_iter().take(self.messages.len().saturating_sub(limit)) {
             self.messages.remove(&id);
         }
     }

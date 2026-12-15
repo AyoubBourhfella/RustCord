@@ -79,6 +79,9 @@ pub struct GoLive {
     pub handle: Option<Arc<voice::StreamHandle>>,
     pub viewers: Vec<Id>,
     requested_at: Instant,
+    connected_at: Option<Instant>,
+    retries: u8,
+    retry_at: Option<Instant>,
     /// Your own picture on your tile.
     pub preview: Option<egui::TextureHandle>,
     preview_seq: u64,
@@ -94,6 +97,8 @@ pub struct Watching {
     pub connected: bool,
     pub handle: Option<Arc<voice::WatchHandle>>,
     requested_at: Instant,
+    connected_at: Option<Instant>,
+    retries: u8,
     pub frame: Option<egui::TextureHandle>,
     seq: u64,
     pub size: (u32, u32),
@@ -140,6 +145,7 @@ pub struct SharePicker {
     selected: Option<String>,
     quality: voice::StreamQuality,
     audio: bool,
+    editing: bool,
     opened: u64,
 }
 
@@ -190,7 +196,7 @@ impl RustCord {
     }
 
     pub fn open_share_picker(&mut self) {
-        if !self.can_go_live() {
+        if !self.voice.as_ref().is_some_and(|v| v.connected) {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -210,21 +216,48 @@ impl RustCord {
                 }
             }
         });
+        let (editing, windows_tab, selected, quality, audio) = if let Some(g) = &self.go_live {
+            (true, g.source.is_window, Some(g.source.id.clone()), g.quality, g.audio)
+        } else {
+            // Discord's defaults: 1080p60 with Nitro, 720p30 without.
+            let q = if self.store.me.as_ref().and_then(|u| u.premium_type).is_some_and(|p| p > 0) {
+                voice::StreamQuality { max_height: 1080, fps: 60 }
+            } else {
+                voice::StreamQuality { max_height: 720, fps: 30 }
+            };
+            (false, false, None, q, true)
+        };
         self.share_picker = Some(SharePicker {
             sources: None,
             rx,
             thumbs: HashMap::new(),
-            windows_tab: false,
-            selected: None,
-            // Discord's defaults: 1080p60 with Nitro, 720p30 without.
-            quality: if self.store.me.as_ref().and_then(|u| u.premium_type).is_some_and(|p| p > 0) {
-                voice::StreamQuality { max_height: 1080, fps: 60 }
-            } else {
-                voice::StreamQuality { max_height: 720, fps: 30 }
-            },
-            audio: true,
+            windows_tab,
+            selected,
+            quality,
+            audio,
+            editing,
             opened: self.ctx.cumulative_pass_nr(),
         });
+    }
+
+    /// Change the active Go Live source, resolution, FPS, or shared audio without stopping the stream.
+    pub fn update_go_live(&mut self, source: voice::ScreenSource, quality: voice::StreamQuality, audio: bool) {
+        let Some(g) = self.go_live.as_mut() else {
+            self.start_go_live(source, quality, audio);
+            return;
+        };
+        if let Some(h) = g.handle.as_ref() {
+            if let Err(e) = h.reconfigure(source.clone(), quality, audio) {
+                self.toast(format!("Couldn't switch stream source: {e}"), true);
+                return;
+            }
+        }
+        g.source = source;
+        g.quality = quality;
+        g.audio = audio;
+        g.preview = None;
+        g.preview_seq = 0;
+        self.toast("Updated live stream!", false);
     }
 
     /// Op 18: ask Discord for a stream in the call you're in.
@@ -249,6 +282,9 @@ impl RustCord {
             handle: None,
             viewers: Vec::new(),
             requested_at: Instant::now(),
+            connected_at: None,
+            retries: 0,
+            retry_at: None,
             preview: None,
             preview_seq: 0,
         });
@@ -261,6 +297,7 @@ impl RustCord {
             h.stop();
         }
         self.backend.send(Command::StreamDelete(g.key));
+        self.voice_cue(crate::audio::Cue::StreamEnded);
     }
 
     // ---- watching ---------------------------------------------------------------
@@ -312,6 +349,8 @@ impl RustCord {
             connected: false,
             handle: None,
             requested_at: Instant::now(),
+            connected_at: None,
+            retries: 0,
             frame: None,
             seq: 0,
             size: (16, 9),
@@ -513,13 +552,20 @@ impl RustCord {
         let watched = self.watching.iter().find(|w| w.gen == gen).map(|w| w.streamer);
         match e {
             voice::StreamEvent::Connected => {
+                let mut started_first = false;
                 if let Some(g) = self.go_live.as_mut().filter(|_| mine) {
                     log::info!("go live: live (stream {gen})");
+                    started_first = g.connected_at.is_none();
                     g.connected = true;
+                    g.connected_at = Some(Instant::now());
+                }
+                if started_first {
+                    self.voice_cue(crate::audio::Cue::StreamStarted);
                 }
                 if let Some(w) = self.watching.iter_mut().find(|w| w.gen == gen) {
                     log::info!("watch: connected (stream {gen})");
                     w.connected = true;
+                    w.connected_at = Some(Instant::now());
                 }
             }
             voice::StreamEvent::Ping(_) => {}
@@ -527,11 +573,52 @@ impl RustCord {
                 log::info!("stream {gen} ended: {reason:?}");
                 let Some(r) = reason else { return };
                 if mine {
-                    self.stop_go_live();
-                    self.toast(format!("Your stream stopped: {r}"), true);
+                    let voice_ok = self.voice.as_ref().is_some_and(|v| v.connected);
+                    let can_retry = voice_ok && !is_fatal_capture_error(&r) && self.go_live.as_ref().is_some_and(|g| g.retries < 3);
+                    if can_retry {
+                        let key = if let Some(g) = self.go_live.as_mut() {
+                            g.retries += 1;
+                            if let Some(h) = g.handle.take() {
+                                h.stop();
+                            }
+                            g.connected = false;
+                            g.connected_at = None;
+                            g.setup = Setup::default();
+                            g.retry_at = Some(Instant::now() + Duration::from_millis(1500));
+                            log::warn!("go live: scheduling auto-reconnect attempt {} after: {r}", g.retries);
+                            g.key.clone()
+                        } else {
+                            return;
+                        };
+                        self.backend.send(Command::StreamDelete(key));
+                        self.toast("Stream connection dropped — reconnecting…", false);
+                    } else {
+                        self.stop_go_live();
+                        self.toast(format!("Your stream stopped: {r}"), true);
+                    }
                 } else if let Some(streamer) = watched {
-                    self.stop_watch(streamer);
-                    self.toast(format!("Stopped watching: {r}"), true);
+                    let still_live = self.store.voice_flags.get(&streamer).is_some_and(|f| f.streaming);
+                    let voice_ok = self.voice.as_ref().is_some_and(|v| v.connected);
+                    let can_retry = voice_ok && still_live && !is_fatal_capture_error(&r) && self.watching.iter().find(|w| w.streamer == streamer).is_some_and(|w| w.retries < 2);
+                    if can_retry {
+                        if let Some(w) = self.watching.iter_mut().find(|w| w.streamer == streamer) {
+                            w.retries += 1;
+                            if let Some(h) = w.handle.take() {
+                                h.stop();
+                            }
+                            w.connected = false;
+                            w.connected_at = None;
+                            w.setup = Setup::default();
+                            w.requested_at = Instant::now();
+                            let key = w.key.clone();
+                            log::warn!("watch: reconnecting to {} (attempt {}) after: {r}", streamer, w.retries);
+                            self.backend.send(Command::StreamDelete(key.clone()));
+                            self.backend.send(Command::StreamWatch(key));
+                        }
+                    } else {
+                        self.stop_watch(streamer);
+                        self.toast(format!("Stopped watching: {r}"), true);
+                    }
                 }
             }
         }
@@ -540,7 +627,29 @@ impl RustCord {
     /// Setup timeouts and new video frames; cheap, every frame.
     pub fn streams_tick(&mut self) {
         let now = Instant::now();
-        if self.go_live.as_ref().is_some_and(|g| !g.connected && now >= g.requested_at + SETUP_TIMEOUT) {
+        // Reset retry budget after a stream has stayed healthy for 60 s.
+        if let Some(g) = self.go_live.as_mut() {
+            if g.connected && g.retries > 0 && g.connected_at.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(60)) {
+                g.retries = 0;
+            }
+            if g.retry_at.is_some_and(|at| now >= at) {
+                g.retry_at = None;
+                g.requested_at = now;
+                g.gen = next_gen();
+                if let Some((guild, channel)) = self.voice.as_ref().filter(|v| v.connected).map(|v| (v.guild, v.channel)) {
+                    log::info!("go live: re-requesting stream {} (attempt {})", g.key, g.retries);
+                    self.backend.send(Command::StreamCreate { guild, channel });
+                } else {
+                    self.stop_go_live();
+                }
+            }
+        }
+        for w in self.watching.iter_mut() {
+            if w.connected && w.retries > 0 && w.connected_at.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(60)) {
+                w.retries = 0;
+            }
+        }
+        if self.go_live.as_ref().is_some_and(|g| !g.connected && g.retry_at.is_none() && now >= g.requested_at + SETUP_TIMEOUT) {
             self.stop_go_live();
             self.toast("Discord didn't set up the stream in time. Try again.", true);
         }
@@ -567,7 +676,12 @@ impl RustCord {
             }
         }
         if self.go_live.is_some() || !self.watching.is_empty() {
-            self.ctx.request_repaint_after(Duration::from_millis(500));
+            let hidden = self.window_hidden || self.ctx.input(|i| i.viewport().minimized == Some(true));
+            if !hidden {
+                self.ctx.request_repaint_after(Duration::from_millis(500));
+            } else if self.go_live.as_ref().is_some_and(|g| g.retry_at.is_some() || !g.connected) || self.watching.iter().any(|w| !w.connected) {
+                self.ctx.request_repaint_after(Duration::from_millis(500));
+            }
             // Every 10 s: what's flowing (for diagnosing quality reports).
             static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
             let due = LAST.lock().map(|mut l| {
@@ -595,6 +709,9 @@ impl RustCord {
 
     /// Fresh pixels for the textures that are on screen.
     fn refresh_frames(&mut self, ctx: &egui::Context) {
+        if self.window_hidden || ctx.input(|i| i.viewport().minimized == Some(true)) {
+            return;
+        }
         for w in self.watching.iter_mut() {
             if let Some(f) = w.handle.as_ref().and_then(|h| h.latest_frame()).filter(|f| f.seq != w.seq) {
                 w.seq = f.seq;
@@ -991,9 +1108,11 @@ impl RustCord {
         while let Ok(msg) = pk.rx.try_recv() {
             match msg {
                 PickerMsg::Sources(s) => {
-                    // Start on Screens; preselect the first one.
+                    // Start on Screens; preselect the first one unless editing an existing share.
                     if let Ok(list) = &s {
-                        pk.selected = list.iter().find(|s| !s.is_window).or(list.first()).map(|s| s.id.clone());
+                        if pk.selected.as_ref().is_none_or(|id| !list.iter().any(|item| &item.id == id)) {
+                            pk.selected = list.iter().find(|s| !s.is_window).or(list.first()).map(|s| s.id.clone());
+                        }
                     }
                     pk.sources = Some(s);
                 }
@@ -1008,6 +1127,8 @@ impl RustCord {
         }
         let screen = ctx.screen_rect();
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut stop_live = false;
+        let is_editing = pk.editing && self.go_live.is_some();
         let mut go: Option<(voice::ScreenSource, voice::StreamQuality, bool)> = None;
         egui::Area::new(egui::Id::new("share_picker_dim")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -1025,7 +1146,8 @@ impl RustCord {
                 .show(ui, |ui| {
                     ui.set_width(620.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Screen Share").font(FontId::new(20.0, egui::FontFamily::Name(crate::style::BOLD.into()))).color(t.header_primary));
+                        let title = if is_editing { "Change Stream Source & Quality" } else { "Screen Share" };
+                        ui.label(RichText::new(title).font(FontId::new(20.0, egui::FontFamily::Name(crate::style::BOLD.into()))).color(t.header_primary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (x, r) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                             if r.hovered() {
@@ -1137,15 +1259,27 @@ impl RustCord {
                     });
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
+                        if is_editing {
+                            let stop_btn = ui.add(
+                                egui::Button::new(RichText::new("Stop Streaming").font(FontId::new(13.5, egui::FontFamily::Name(crate::style::BOLD.into()))).color(Color32::WHITE))
+                                    .fill(LIVE_RED)
+                                    .rounding(8.0)
+                                    .min_size(vec2(124.0, 38.0)),
+                            );
+                            if stop_btn.clicked() {
+                                stop_live = true;
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let chosen = pk.selected.as_ref().and_then(|id| pk.sources.as_ref()?.as_ref().ok()?.iter().find(|s| &s.id == id).cloned());
                             let enabled = chosen.is_some();
+                            let action_label = if is_editing { "Apply Changes" } else { "Go Live" };
                             let b = ui.add_enabled(
                                 enabled,
-                                egui::Button::new(RichText::new("Go Live").font(FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into()))).color(Color32::WHITE))
+                                egui::Button::new(RichText::new(action_label).font(FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into()))).color(Color32::WHITE))
                                     .fill(t.accent)
                                     .rounding(8.0)
-                                    .min_size(vec2(110.0, 38.0)),
+                                    .min_size(vec2(120.0, 38.0)),
                             );
                             if b.clicked() {
                                 if let Some(s) = chosen {
@@ -1159,9 +1293,16 @@ impl RustCord {
                     });
                 });
         });
-        if let Some((s, q, a)) = go {
+        if stop_live {
             self.share_picker = None;
-            self.start_go_live(s, q, a);
+            self.stop_go_live();
+        } else if let Some((s, q, a)) = go {
+            self.share_picker = None;
+            if is_editing {
+                self.update_go_live(s, q, a);
+            } else {
+                self.start_go_live(s, q, a);
+            }
         } else if close {
             self.share_picker = None;
         }
@@ -1181,6 +1322,19 @@ pub fn quality_tier(_width: u32, height: u32) -> u32 {
 pub fn quality_fps(fps: f32) -> u32 {
     let rounded = fps.round() as u32;
     [15u32, 24, 30, 60].into_iter().find(|rate| rounded.abs_diff(*rate) <= 2).unwrap_or(rounded)
+}
+
+fn is_fatal_capture_error(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("stopped sharing")
+        || r.contains("source")
+        || r.contains("permission")
+        || r.contains("4k")
+        || r.contains("unavailable")
+        || r.contains("exceeds")
+        || r.contains("camera")
+        || r.contains("4014")
+        || r.contains("4022")
 }
 
 fn ids(v: &Value) -> Vec<Id> {

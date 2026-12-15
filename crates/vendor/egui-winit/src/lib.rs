@@ -67,6 +67,10 @@ pub struct EventResponse {
 
 // ----------------------------------------------------------------------------
 
+/// RustCord: minimum interval (ms) between passive `CursorMoved` repaints.
+/// Coalesces high-polling-rate mouse moves so WGL/DWM doesn't thrash or flicker.
+pub static CURSOR_REPAINT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(16);
+
 /// Handles the integration between egui and a winit Window.
 ///
 /// Instantiate one of these per viewport/window.
@@ -80,6 +84,7 @@ pub struct State {
     pointer_pos_in_points: Option<egui::Pos2>,
     any_pointer_button_down: bool,
     current_cursor_icon: Option<egui::CursorIcon>,
+    last_cursor_repaint: web_time::Instant,
 
     clipboard: clipboard::Clipboard,
 
@@ -129,6 +134,7 @@ impl State {
             pointer_pos_in_points: None,
             any_pointer_button_down: false,
             current_cursor_icon: None,
+            last_cursor_repaint: web_time::Instant::now(),
 
             clipboard: clipboard::Clipboard::new(
                 display_target.display_handle().ok().map(|h| h.as_raw()),
@@ -300,9 +306,31 @@ impl State {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.on_cursor_moved(window, *position);
-                EventResponse {
-                    repaint: true,
-                    consumed: self.egui_ctx.is_using_pointer(),
+                let active_drag = self.any_pointer_button_down || self.egui_ctx.is_using_pointer();
+                if active_drag {
+                    self.last_cursor_repaint = web_time::Instant::now();
+                    EventResponse {
+                        repaint: true,
+                        consumed: self.egui_ctx.is_using_pointer(),
+                    }
+                } else {
+                    let min_ms = CURSOR_REPAINT_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if min_ms > 0 {
+                        let elapsed = self.last_cursor_repaint.elapsed();
+                        let min = std::time::Duration::from_millis(min_ms);
+                        if elapsed < min {
+                            self.egui_ctx.request_repaint_after(min - elapsed);
+                            return EventResponse {
+                                repaint: false,
+                                consumed: false,
+                            };
+                        }
+                    }
+                    self.last_cursor_repaint = web_time::Instant::now();
+                    EventResponse {
+                        repaint: true,
+                        consumed: false,
+                    }
                 }
             }
             WindowEvent::CursorLeft { .. } => {

@@ -505,6 +505,7 @@ impl Painter {
             self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
 
             self.gl.disable(glow::SCISSOR_TEST);
+            self.gl.flush();
 
             check_for_gl_error!(&self.gl, "painting");
         }

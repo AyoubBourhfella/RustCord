@@ -415,6 +415,14 @@ pub struct RustCord {
     pub voice_ui: crate::voice_call::VoiceUi,
     /// The soundboard picker, the servers' sounds and sounds waiting to play.
     pub soundboard: crate::ui::soundboard::Soundboard,
+    /// Custom Personal Soundboard library (local clips + saved Discord sounds).
+    pub personal_soundboard: crate::personal_soundboard::PersonalSoundboard,
+    /// Personal Sticker library (saved server/Discord stickers + imported local images).
+    pub personal_stickers: crate::personal_stickers::PersonalStickers,
+    /// Floating Go Live Streaming Overlay state.
+    pub stream_overlay: crate::ui::stream_overlay::StreamOverlay,
+    /// Built-in lightweight YouTube + local audio player.
+    pub music: crate::music::MusicPlayer,
     /// Games' Rich Presence by connection: (application ID, activity).
     pub rpc_activities: std::collections::BTreeMap<u64, (String, serde_json::Value)>,
     /// What RustCord last put in your presence, so it's only re-sent when it changes.
@@ -451,10 +459,16 @@ pub struct RustCord {
     device_theme_at: Option<Instant>,
     /// The notification-area icon's picks (Open, About, Reset, Restart, Quit).
     tray: Option<std::sync::mpsc::Receiver<crate::tray::TrayAction>>,
+    /// Global multi-key hotkey events (Work while unfocused/minimized/in-game).
+    hotkey_rx: std::sync::mpsc::Receiver<crate::hotkey::HotkeyAction>,
+    /// True once Tray Quit / Restart requested a genuine application exit.
+    quitting: bool,
+    /// Admin dragging a voice user `(guild, user, from_channel)` to another voice channel.
+    pub voice_user_drag: Option<(Id, Id, Id)>,
     /// Whether the tray icon is actually on screen (a Linux panel can restart).
     tray_usable: bool,
     /// The window is hidden in the notification area.
-    window_hidden: bool,
+    pub window_hidden: bool,
     /// Automatic updates (an installed copy on Windows only).
     pub updater: Option<crate::updater::Updater>,
     /// Discord's "Briefly leave voice?" before restarting into an update.
@@ -563,13 +577,32 @@ impl RustCord {
         let expanded_folders = crate::features::load_open_folders(config_dir.as_deref());
         let prefs = crate::features::load_prefs(config_dir.as_deref());
         let last_call = if demo { None } else { crate::ui::voice_notice::load(config_dir.as_deref()) };
+        let personal_soundboard = crate::personal_soundboard::PersonalSoundboard::load(config_dir.as_deref());
+        let personal_stickers = crate::personal_stickers::PersonalStickers::load(config_dir.as_deref());
+        let music = crate::music::MusicPlayer::new(config_dir.clone(), prefs.music_volume);
+        let mut audio = crate::audio::AudioPlayer::default();
+        let _ = audio.load_cues();
         crate::emoji::set_skin_tone(prefs.skin_tone);
         crate::features::apply_zoom(&cc.egui_ctx, prefs.zoom);
         crate::features::apply_prefs(&prefs);
+        if let Some(gl) = cc.gl.as_ref() {
+            use eframe::glow::HasContext as _;
+            // SAFETY: `cc.gl` is the live, current OpenGL context during app creation.
+            let (vendor, renderer, version) = unsafe {
+                (
+                    gl.get_parameter_string(eframe::glow::VENDOR),
+                    gl.get_parameter_string(eframe::glow::RENDERER),
+                    gl.get_parameter_string(eframe::glow::VERSION),
+                )
+            };
+            log::info!("graphics: GL vendor={vendor:?} renderer={renderer:?} version={version:?}");
+            crate::diagnostics::resource_log::set_gpu_info(vendor, renderer, version);
+        }
         let Launch { accounts, session } = launch;
         let nav = crate::features::load_nav(crate::features::nav_file(session.as_ref().map(|(id, _)| *id)).as_deref());
         let tray = crate::tray::start(cc.egui_ctx.clone());
         let tray_usable = tray.is_some();
+        let hotkey_rx = crate::hotkey::start_global_hotkeys(cc.egui_ctx.clone());
 
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
@@ -627,7 +660,7 @@ impl RustCord {
             autoscroll: Default::default(),
             guild_pages: Default::default(),
             pending_dm: None,
-            audio: Default::default(),
+            audio,
             video_player: None,
             video_channel: None,
             embed_view: None,
@@ -728,6 +761,10 @@ impl RustCord {
             dismissed_calls: Default::default(),
             voice_ui: crate::voice_call::VoiceUi::load(),
             soundboard: Default::default(),
+            personal_soundboard,
+            personal_stickers,
+            stream_overlay: Default::default(),
+            music,
             rpc_activities: Default::default(),
             rpc_sent: None,
             spotify_at: None,
@@ -762,6 +799,9 @@ impl RustCord {
             notified: None,
             device_theme_at: None,
             tray,
+            hotkey_rx,
+            quitting: false,
+            voice_user_drag: None,
             tray_usable,
             window_hidden: false,
             updater: crate::updater::Updater::start(&cc.egui_ctx),
@@ -783,6 +823,7 @@ impl RustCord {
         };
 
         app.restore_theme();
+        app.sync_global_hotkeys();
         log::info!("startup: window up {} ms after start", crate::diagnostics::ms_since_start());
 
         // Downloaded copies of videos that could not be streamed last time.
@@ -931,18 +972,75 @@ impl RustCord {
         self.restore_nav = nav.as_ref().map(|n| (n.guild, n.channel));
     }
 
-    /// Whether the title bar's X can hide the window in the notification
-    /// area. Linux only for now: on Windows a hidden window gets no frames,
-    /// so RustCord would stop handling anything (the tray's picks included)
-    /// until it is shown again.
+    /// Whether closing the window hides RustCord in the dock / notification area.
     pub fn tray_available(&self) -> bool {
-        cfg!(target_os = "linux") && self.tray.is_some() && self.tray_usable
+        cfg!(any(windows, target_os = "linux")) && self.tray.is_some() && self.tray_usable
     }
 
-    /// "Minimize RustCord to System Tray": the title bar's X hides the window
-    /// (only that X: a close from outside, like the updater's or a second
-    /// launch's, still quits, so settings get saved).
+    /// Push the current custom 1-to-3 key keybinds to the background hotkey listeners.
+    pub fn sync_global_hotkeys(&self) {
+        use crate::hotkey::{GlobalBinding, HotkeyAction};
+        crate::hotkey::set_push_to_talk_combo(self.voice_ui.prefs.push_to_talk, &self.prefs.keybinds.ptt);
+        let kb = &self.prefs.keybinds;
+        crate::hotkey::update_global_hotkeys(vec![
+            GlobalBinding { action: HotkeyAction::ToggleMute, keys: kb.toggle_mute.clone() },
+            GlobalBinding { action: HotkeyAction::ToggleDeafen, keys: kb.toggle_deafen.clone() },
+            GlobalBinding { action: HotkeyAction::ToggleOverlayLock, keys: kb.overlay_lock.clone() },
+            GlobalBinding { action: HotkeyAction::ToggleOverlay, keys: kb.overlay_toggle.clone() },
+            GlobalBinding { action: HotkeyAction::MusicPlayPause, keys: kb.music_play_pause.clone() },
+            GlobalBinding { action: HotkeyAction::MusicNext, keys: kb.music_next.clone() },
+            GlobalBinding { action: HotkeyAction::MusicPrev, keys: kb.music_prev.clone() },
+            GlobalBinding { action: HotkeyAction::StopSoundboard, keys: kb.stop_soundboard.clone() },
+        ]);
+    }
+
+    /// Execute any triggered global hotkey action received from the background watcher.
+    fn pump_global_hotkeys(&mut self, ctx: &egui::Context) {
+        let actions: Vec<_> = self.hotkey_rx.try_iter().collect();
+        for act in actions {
+            use crate::hotkey::HotkeyAction;
+            match act {
+                HotkeyAction::ToggleMute => self.toggle_self_mute(),
+                HotkeyAction::ToggleDeafen => self.toggle_self_deaf(),
+                HotkeyAction::ToggleOverlayLock => self.toggle_overlay_lock(),
+                HotkeyAction::ToggleOverlay => self.toggle_stream_overlay(),
+                HotkeyAction::MusicPlayPause => {
+                    if self.music.current_track().is_some() {
+                        self.music.toggle_pause();
+                    } else if !self.music.queue.is_empty() {
+                        self.music.play_index(0, Duration::ZERO, &mut self.audio, ctx.clone());
+                    }
+                }
+                HotkeyAction::MusicNext => self.music.next(&mut self.audio, ctx.clone()),
+                HotkeyAction::MusicPrev => self.music.prev(&mut self.audio, ctx.clone()),
+                HotkeyAction::StopSoundboard => {
+                    self.audio.stop_effects();
+                    voice::stop_soundboard_pcm();
+                }
+            }
+        }
+    }
+
+    /// Admin / MOVE_MEMBERS: move a member from one voice channel to `target_channel`.
+    pub fn move_voice_member(&mut self, guild: Id, user: Id, target_channel: Id) {
+        self.api(
+            "voice-mod",
+            reqwest::Method::PATCH,
+            format!("/guilds/{guild}/members/{user}"),
+            Some(serde_json::json!({ "channel_id": target_channel.to_string() })),
+        );
+    }
+
+    /// "Minimize RustCord to System Tray": hide the window to the tray while keeping
+    /// the event loop alive on Windows (`WS_EX_TOOLWINDOW` off-screen).
     pub fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if self.hwnd != 0 {
+            crate::tray::hide_window_to_tray(self.hwnd);
+            self.window_hidden = true;
+            log::info!("window: hidden in the notification area");
+            return;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.window_hidden = true;
         log::info!("window: hidden in the notification area");
@@ -950,6 +1048,13 @@ impl RustCord {
 
     /// Bring the window back from the notification area.
     fn show_window(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if self.hwnd != 0 {
+            crate::tray::restore_window_from_tray(self.hwnd);
+            self.window_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            return;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -980,7 +1085,10 @@ impl RustCord {
                         self.select_channel(Some(channel));
                     }
                 }
-                TrayAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 TrayAction::Restart => self.restart(ctx),
                 // Linux: the desktop's notification-area host went away or
                 // came back. Never leave the window hidden without an icon.
@@ -1034,6 +1142,7 @@ impl RustCord {
                 Err(e) => log::warn!("tray: couldn't restart: {e}"),
             }
         }
+        self.quitting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -1362,7 +1471,10 @@ impl RustCord {
                 self.toast(format!("Message failed to send: {error}"), true);
             }
             Event::Error(e) => self.toast(e, true),
-            Event::Bytes { url, result } if self.soundboard.pending.contains_key(&url) => {
+            Event::Bytes { url, result } if self.personal_stickers.pending_lottie_send.contains_key(&url) => {
+                self.personal_sticker_lottie_bytes(&url, result.ok());
+            }
+            Event::Bytes { url, result } if self.soundboard.pending.contains_key(&url) || self.soundboard.pending_broadcast.contains_key(&url) || self.personal_soundboard.pending_save.contains_key(&url) => {
                 self.soundboard_bytes(&url, result.as_ref().ok().cloned());
                 if let Ok(bytes) = result {
                     self.audio.remember(url, bytes);
@@ -2930,6 +3042,7 @@ impl RustCord {
         let nonce = Id(Id::from_timestamp_ms(now_ms()).0 | n);
         let guild_id = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let content = self.expand_shortcodes(&content, channel);
+        let content = self.resolve_external_emojis(&content, channel);
         let content = self.resolve_mentions(&content, channel);
 
         let reply = self.reply.take().filter(|r| r.channel == channel);
@@ -3101,7 +3214,15 @@ impl RustCord {
     }
 
     fn load_theme_file(&mut self, path: &str) {
-        match std::fs::read_to_string(path) {
+        const MAX_LOCAL_THEME_BYTES: u64 = 2 * 1024 * 1024;
+        let read = std::fs::metadata(path).and_then(|m| {
+            if m.len() > MAX_LOCAL_THEME_BYTES {
+                Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "theme file exceeds 2 MB limit"))
+            } else {
+                std::fs::read_to_string(path)
+            }
+        });
+        match read {
             Ok(css) => {
                 self.theme_css = css;
                 self.theme_status = format!("Loaded {path}");
@@ -3798,24 +3919,7 @@ impl RustCord {
         let pass = ctx.cumulative_pass_nr();
         let place: Option<PlayerPlace> = ctx.data(|d| d.get_temp(egui::Id::new("embed_view_place"))).filter(|p: &PlayerPlace| p.pass == pass);
         let ppp = ctx.pixels_per_point();
-        // The pointer rests on a play button: get the webview ready now, so
-        // the click only has to load the page.
-        let now = ctx.input(|i| i.time);
-        let warm_id = egui::Id::new("embed_view_warm");
-        let hovered = ctx.data(|d| d.get_temp::<(u64, f64)>(warm_id)).is_some_and(|(p, since)| p == pass && now - since >= 0.1);
-        if hovered && self.embed_view.is_none() && self.embed_request.is_none() {
-            let t = Instant::now();
-            match EmbedView::warm(frame) {
-                Ok(v) => {
-                    log::info!("embed player: webview warmed up in {} ms", t.elapsed().as_millis());
-                    self.embed_view = Some(v);
-                }
-                Err(e) => {
-                    log::warn!("embed player (warm-up): {e}");
-                    ctx.data_mut(|d| d.remove::<(u64, f64)>(warm_id));
-                }
-            }
-        }
+        // Do not speculatively spawn WebView2 (Chromium) on hover; only create it when the user clicks play.
         if let (Some(req), Some(p)) = (&self.embed_request, place) {
             if p.key == req.key {
                 let reused = self.embed_view.is_some();
@@ -3868,6 +3972,17 @@ impl RustCord {
 }
 
 impl eframe::App for RustCord {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        #[cfg(windows)]
+        {
+            return egui::Rgba::from(self.theme.bg_primary).to_array();
+        }
+        #[cfg(not(windows))]
+        {
+            egui::Rgba::TRANSPARENT.to_array()
+        }
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.sync_window_focus(raw);
         // A test window driven by dev input sits in the background; it takes
@@ -3880,6 +3995,12 @@ impl eframe::App for RustCord {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.window_hidden && self.hwnd != 0 {
+            crate::tray::restore_rect_before_exit(self.hwnd);
+        }
+        crate::win_overlay::shutdown();
+        voice::clear_music_pcm();
+        self.music.stop();
         self.save_nav();
         if self.zoom_unsaved.take().is_some() {
             self.save_prefs();
@@ -3888,6 +4009,7 @@ impl eframe::App for RustCord {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
+        crate::net_images::sweep_textures(ctx);
         crate::emoji::pump_text_emoji(ctx);
         if !self.corners_rounded {
             self.corners_rounded = true;
@@ -3913,6 +4035,13 @@ impl eframe::App for RustCord {
             crate::linux::pump(ctx, web_page_open);
         }
         self.tray_actions(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.quitting && self.prefs.close_to_tray && self.tray_available() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(ctx);
+            }
+        }
+        self.pump_global_hotkeys(ctx);
         self.handle_shortcuts(ctx);
         self.pump_events();
         if let (Some(action), Some(ch)) = (DEV_ACTION.lock().ok().and_then(|mut a| a.take()), self.current_channel) {
@@ -3976,6 +4105,8 @@ impl eframe::App for RustCord {
         self.registry_tick();
         self.calls_tick();
         self.streams_tick();
+        self.prune_soundboard_effects();
+        self.music_tick(ctx);
         // An AutoMod alert's "Remove Restrictions" finished.
         match self.api_take("automod_clear_raid") {
             Some(Ok(_)) => self.toast("Restrictions removed.", false),
@@ -3999,15 +4130,41 @@ impl eframe::App for RustCord {
         // With nothing on screen that changes by itself (no toast, nobody
         // typing, no call or stream), a slow heartbeat is enough: everything
         // else redraws when its event arrives.
+        let hidden_or_min = self.window_hidden || ctx.input(|i| i.viewport().minimized == Some(true));
         let lively = !self.toasts.is_empty() || self.store.typing.values().any(|t| !t.is_empty()) || self.voice.is_some() || self.go_live.is_some() || !self.watching.is_empty();
-        let every = if self.audio.is_playing() {
-            150
-        } else if lively {
-            1000
-        } else {
-            4000
+        let perf = crate::ui::performance_mode();
+        let every = match perf {
+            0 => if hidden_or_min { 5000 } else if self.audio.is_playing() || self.music.is_playing() { 150 } else if lively { 1000 } else { 4000 },
+            1 => if hidden_or_min { 10000 } else if self.audio.is_playing() || self.music.is_playing() { 350 } else if lively { 2000 } else { 6000 },
+            _ => if hidden_or_min { 15000 } else if self.audio.is_playing() || self.music.is_playing() { 750 } else if lively { 4000 } else { 10000 },
         };
         ctx.request_repaint_after(Duration::from_millis(every));
+        {
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+            static HIDDEN_SINCE: AtomicU64 = AtomicU64::new(0);
+            static TRIMMED_HIDDEN: AtomicBool = AtomicBool::new(false);
+            if hidden_or_min {
+                let now_s = ctx.input(|i| i.time) as u64;
+                let since = HIDDEN_SINCE.load(Ordering::Relaxed);
+                let (delay_s, keep_channels) = match perf {
+                    0 => (10, 6),
+                    1 => (5, 4),
+                    _ => (3, 2),
+                };
+                if since == 0 {
+                    HIDDEN_SINCE.store(now_s.max(1), Ordering::Relaxed);
+                } else if now_s >= since + delay_s && !TRIMMED_HIDDEN.swap(true, Ordering::AcqRel) {
+                    crate::net_images::drop_stale_files();
+                    crate::net_images::drop_stale_decoded();
+                    self.store.trim_idle_channels(self.current_channel, keep_channels);
+                    crate::diagnostics::release_unused_memory();
+                    crate::diagnostics::trim_working_set();
+                }
+            } else {
+                HIDDEN_SINCE.store(0, Ordering::Relaxed);
+                TRIMMED_HIDDEN.store(false, Ordering::Relaxed);
+            }
+        }
         self.perf.add("total", frame_start);
         if self.perf.on {
             // The whole previous frame on the UI thread (update + tessellate
@@ -4028,10 +4185,39 @@ impl eframe::App for RustCord {
         }
         self.trim_memory(ctx);
         {
-            let (input, foreground) = ctx.input(|i| (!i.events.is_empty(), i.focused && i.viewport().minimized != Some(true)));
+            let (input, focused, minimized) = ctx.input(|i| (!i.events.is_empty(), i.focused, i.viewport().minimized == Some(true)));
+            let foreground = focused && !minimized;
             let in_call = self.voice.is_some() || self.go_live.is_some() || !self.watching.is_empty();
-            let busy = self.audio.is_playing() || self.gif_picker.is_some() || self.emoji_picker.is_some();
+            let busy = self.audio.is_playing() || self.music.is_playing() || self.gif_picker.is_some() || self.emoji_picker.is_some();
             crate::diagnostics::idle::note(input, foreground, busy, in_call);
+            if crate::diagnostics::resource_log::is_enabled() {
+                let sample = crate::diagnostics::resource_log::FrameSample {
+                    frame_ms: frame_start.elapsed().as_secs_f64() * 1000.0,
+                    focused,
+                    minimized,
+                    hidden: self.window_hidden,
+                    perf_mode: perf,
+                    voice: self.voice.is_some(),
+                    voice_iso: self.voice_ui.prefs.voice_isolation,
+                    voice_aec: if self.voice_ui.prefs.custom_profile {
+                        self.voice_ui.prefs.echo_cancellation
+                    } else {
+                        self.voice_ui.prefs.voice_isolation
+                    },
+                    voice_agc: if self.voice_ui.prefs.custom_profile {
+                        self.voice_ui.prefs.automatic_gain_control
+                    } else {
+                        self.voice_ui.prefs.voice_isolation
+                    },
+                    go_live: self.go_live.is_some(),
+                    watching: self.watching.len(),
+                    camera: self.camera.on.is_some(),
+                    hw_video: self.voice_ui.prefs.video_hardware_acceleration,
+                    overlay: self.stream_overlay_visible(),
+                    music: self.music.has_active_track(),
+                };
+                crate::diagnostics::resource_log::record_frame(sample, ctx);
+            }
         }
         // Hand heap the allocator no longer uses back to Windows: shortly
         // after start-up (loading the account frees a lot at once) and then
@@ -4041,9 +4227,19 @@ impl eframe::App for RustCord {
             static NEXT: AtomicU64 = AtomicU64::new(6);
             let now = ctx.input(|i| i.time) as u64;
             if now >= NEXT.load(Ordering::Relaxed) {
-                NEXT.store(now + if now < 30 { 8 } else { 30 }, Ordering::Relaxed);
+                let step = match perf {
+                    0 => if now < 30 { 8 } else { 30 },
+                    1 => if now < 30 { 8 } else { 15 },
+                    _ => if now < 20 { 6 } else { 10 },
+                };
+                NEXT.store(now + step, Ordering::Relaxed);
                 crate::net_images::drop_stale_files();
                 crate::net_images::drop_stale_decoded();
+                self.audio.prune_finished_effects();
+                if perf >= 2 {
+                    self.store.trim_idle_channels(self.current_channel, 3);
+                    crate::diagnostics::trim_working_set();
+                }
                 crate::diagnostics::release_unused_memory();
                 // Dev aid (`--features memprof`): who owns the heap, once.
                 #[cfg(feature = "memprof")]

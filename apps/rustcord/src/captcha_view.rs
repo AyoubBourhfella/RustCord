@@ -11,7 +11,7 @@ use eframe::egui;
 use std::sync::mpsc::{sync_channel, Receiver};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::HasWindowHandle;
-use wry::{WebView, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
 
 /// What Discord's "captcha required" reply asks for.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,12 +43,15 @@ impl Challenge {
 
 pub struct CaptchaView {
     view: WebView,
+    _context: Box<WebContext>,
     answers: Receiver<String>,
 }
 
 fn https_host(value: &str) -> Option<String> {
     let url = url::Url::parse(value).ok()?;
-    (url.scheme() == "https").then(|| url.host_str().map(str::to_ascii_lowercase)).flatten()
+    (url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none())
+        .then(|| url.host_str().map(str::to_ascii_lowercase))
+        .flatten()
 }
 
 fn allowed_navigation(value: &str) -> bool {
@@ -71,7 +74,7 @@ fn script(challenge: &Challenge, capability: &str) -> String {
     let rqdata = serde_json::to_string(&challenge.rqdata).unwrap_or_else(|_| "null".into());
     format!(
         r#"(function () {{
-  if (window.top !== window || location.hostname !== "discord.com") return;
+  if (window.top !== window || location.origin !== "https://discord.com") return;
   var start = function () {{
     document.documentElement.innerHTML = "<head><meta name='viewport' content='width=device-width'></head><body style='margin:0;background:#2b2d31;display:flex;align-items:center;justify-content:center;min-height:100vh'><div id='c'></div></body>";
     window.__rustcordCaptcha = function () {{
@@ -103,7 +106,8 @@ impl CaptchaView {
         let (send, answers) = sync_channel(1);
         let capability: String = (0..32).map(|_| format!("{:02x}", rand::random::<u8>())).collect::<String>() + ":";
         let prefix = capability.clone();
-        let view = WebViewBuilder::new()
+        let mut context = Box::new(WebContext::new(None));
+        let view = WebViewBuilder::new_with_web_context(&mut context)
             .with_url("https://discord.com/robots.txt")
             .with_user_agent(discord::fingerprint::user_agent())
             .with_incognito(true)
@@ -130,7 +134,7 @@ impl CaptchaView {
             .with_bounds(bounds(rect, pixels_per_point))
             .build_as_child(parent)
             .map_err(|e| format!("Couldn't open the captcha: {e}"))?;
-        Ok(Self { view, answers })
+        Ok(Self { view, _context: context, answers })
     }
 
     /// The solved captcha's answer, once the person has completed it. `Err` if the

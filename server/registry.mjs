@@ -41,8 +41,29 @@ export async function handle(request, store, now = Math.floor(Date.now() / 1000)
   const type = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
   if (type !== "application/json") return json({ error: "send application/json" }, 415);
   // 50 keys and their JSON wrapping: anything much longer isn't one of ours.
-  const text = await request.text();
-  if (text.length > 4096) return json({ error: "too long" }, 413);
+  // Reject oversized bodies before buffering them in full.
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > 4096) return json({ error: "too long" }, 413);
+  let text = "";
+  if (request.body) {
+    const reader = request.body.getReader();
+    const decoder = new TextDecoder();
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > 4096) {
+        try { await reader.cancel(); } catch {}
+        return json({ error: "too long" }, 413);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } else {
+    text = await request.text();
+    if (text.length > 4096) return json({ error: "too long" }, 413);
+  }
   let body;
   try {
     body = JSON.parse(text);

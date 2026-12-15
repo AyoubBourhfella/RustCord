@@ -124,8 +124,8 @@ pub enum Command {
     /// Look at what your Spotify is playing and put it in (or take it out of) your
     /// presence. `share`: "Share your detected activities" is on.
     SpotifyPoll { share: bool, user: Id, fresh: bool },
-    /// Turn the camera on (this device id; "" = the first camera) or off, in the running call.
-    Camera(Option<String>),
+    /// Turn the camera on (a physical webcam or 2-image reactive virtual camera) or off.
+    Camera(Option<crate::camera::CameraRequest>),
     /// Send a raw gateway payload (e.g. op 31, the soundboard sounds request).
     GatewaySend(serde_json::Value),
     /// Who READY tells Rich Presence programs they talk to.
@@ -799,6 +799,18 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if let Some(h) = registry.take() {
                     h.abort();
                 }
+                // Clear per-account state so nothing leaks across account switches.
+                *ack_token.lock().await = None;
+                if let Ok(mut u) = rpc_user.lock() {
+                    *u = serde_json::Value::Null;
+                }
+                if let Ok(mut s) = spotify_now.lock() {
+                    *s = None;
+                }
+                if let Ok(mut c) = spotify_token.lock() {
+                    *c = None;
+                }
+                discord::reqlog::clear();
                 em = base.for_session(session);
                 presence_cache::set_account(account);
                 http = Http::new(Some(token.clone()));
@@ -1089,9 +1101,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let cfg = voice::VoiceConfig { user_id: user.0, session_id, token, endpoint, server_id: server.0, channel_id: channel.0 };
                 let em2 = em.clone();
                 let handle = voice::VoiceHandle::connect(cfg, tokio::runtime::Handle::current(), move |e| em2.emit(Event::Voice(gen, e)));
-                if let Some((_, _, mute, deaf)) = voice_where {
-                    handle.set_self_mute(mute);
-                    handle.set_self_deaf(deaf);
+                if let Some((_, ch, mute, deaf)) = &mut voice_where {
+                    *ch = channel;
+                    handle.set_self_mute(*mute);
+                    handle.set_self_deaf(*deaf);
                 }
                 for (user, volume) in &user_volumes {
                     handle.set_user_volume(*user, *volume);
@@ -1307,9 +1320,18 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     busy.store(false, SeqCst);
                 });
             }
-            Command::Camera(device) => {
+            Command::Camera(req) => {
+                let send_self_video = |on: bool| {
+                    log::info!(
+                        "camera: gateway voice_state self_video={on} (has_channel={})",
+                        voice_where.is_some()
+                    );
+                    if let (Some((guild, channel, mute, deaf)), Some(g)) = (voice_where, &gateway) {
+                        let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), mute, deaf, on)));
+                    }
+                };
                 let was_on = video_on;
-                let result = match device {
+                let opened: Result<Option<voice::Camera>, String> = match req {
                     None => {
                         if let Some(c) = &call {
                             c.set_camera(None);
@@ -1317,15 +1339,29 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         video_on = false;
                         Ok(None)
                     }
-                    Some(device) => {
+                    Some(crate::camera::CameraRequest::Device { id, fallback_reactive }) => {
                         let wake = em.waker();
                         // Opening a camera takes up to a second: off the async threads. A camera
                         // another preview just let go of can need a moment, hence the retries.
-                        let opened = tokio::task::spawn_blocking(move || {
-                            let device = if device.is_empty() {
-                                voice::cameras().into_iter().next().map(|c| c.id).ok_or_else(|| "no camera is connected".to_string())?
+                        tokio::task::spawn_blocking(move || {
+                            let device = if id.is_empty() {
+                                match voice::cameras().into_iter().next().map(|c| c.id) {
+                                    Some(phys) => phys,
+                                    None => match fallback_reactive {
+                                        Some((idle, talking, talking_flag, interval_ms)) => {
+                                            let cfg = crate::camera::build_reactive_config(
+                                                &idle,
+                                                &talking,
+                                                talking_flag,
+                                                interval_ms,
+                                            )?;
+                                            return voice::Camera::open_reactive(cfg, wake);
+                                        }
+                                        None => return Err("no camera is connected".to_string()),
+                                    },
+                                }
                             } else {
-                                device
+                                id
                             };
                             let mut last = String::new();
                             for attempt in 0..3 {
@@ -1341,25 +1377,50 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             Err(last)
                         })
                         .await
-                        .unwrap_or_else(|_| Err("the camera could not be started".into()));
-                        match (opened, &call) {
-                            (Ok(camera), Some(c)) => {
-                                if c.set_camera(Some(&camera)) {
-                                    video_on = true;
-                                    Ok(Some(std::sync::Arc::new(camera)))
-                                } else {
-                                    Err("the call has ended".to_string())
-                                }
-                            }
-                            (Ok(_), None) => Err("you're not connected to voice".to_string()),
-                            (Err(e), _) => Err(e),
-                        }
+                        .unwrap_or_else(|_| Err("the camera could not be started".into()))
+                        .map(Some)
+                    }
+                    Some(crate::camera::CameraRequest::Reactive { idle, talking, talking_flag, interval_ms }) => {
+                        let wake = em.waker();
+                        tokio::task::spawn_blocking(move || {
+                            let cfg = crate::camera::build_reactive_config(&idle, &talking, talking_flag, interval_ms)?;
+                            voice::Camera::open_reactive(cfg, wake)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("the reactive camera could not be started".into()))
+                        .map(Some)
                     }
                 };
-                if video_on != was_on {
-                    if let (Some((guild, channel, mute, deaf)), Some(g)) = (voice_where, &gateway) {
-                        let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), mute, deaf, video_on)));
+                let result = match (opened, &call) {
+                    (Ok(None), _) => Ok(None),
+                    (Ok(Some(camera)), Some(c)) => {
+                        // Announce `self_video: true` before starting camera RTP so room peers
+                        // open our video track before the first keyframe arrives.
+                        if !was_on {
+                            send_self_video(true);
+                        }
+                        if c.set_camera(Some(&camera)) {
+                            video_on = true;
+                            Ok(Some(std::sync::Arc::new(camera)))
+                        } else {
+                            video_on = false;
+                            if !was_on {
+                                send_self_video(false);
+                            }
+                            Err("the call has ended".to_string())
+                        }
                     }
+                    (Ok(Some(_)), None) => {
+                        video_on = false;
+                        Err("you're not connected to voice".to_string())
+                    }
+                    (Err(e), _) => {
+                        video_on = false;
+                        Err(e)
+                    }
+                };
+                if was_on && !video_on {
+                    send_self_video(false);
                 }
                 em.emit(Event::Camera(result));
             }
@@ -1603,6 +1664,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if let Some(g) = gateway.take() {
                     let _ = g.send(GatewayCommand::Shutdown);
                 }
+                *ack_token.lock().await = None;
+                if let Ok(mut u) = rpc_user.lock() {
+                    *u = serde_json::Value::Null;
+                }
+                if let Ok(mut s) = spotify_now.lock() {
+                    *s = None;
+                }
+                if let Ok(mut c) = spotify_token.lock() {
+                    *c = None;
+                }
+                discord::reqlog::clear();
                 presence_cache::set_account(None);
                 tokio::spawn(end_session(std::mem::replace(&mut http, Http::new(None)), done));
                 if let Some(h) = registry.take() {
@@ -1683,13 +1755,26 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::FetchBytes(url) => {
                 let (client, em) = (http.plain_client().clone(), em.clone());
                 tokio::spawn(async move {
+                    const MAX_FETCH_BYTES: usize = 64 * 1024 * 1024;
                     let result = async {
-                        let resp = client.get(&url).send().await?.error_for_status()?;
-                        Ok::<_, reqwest::Error>(resp.bytes().await?)
+                        let parsed = url::Url::parse(&url).map_err(|_| "invalid URL".to_string())?;
+                        if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+                            return Err("refused non-HTTPS URL".to_string());
+                        }
+                        let mut resp = client.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
+                        if resp.content_length().is_some_and(|n| n > MAX_FETCH_BYTES as u64) {
+                            return Err("file is too large".to_string());
+                        }
+                        let mut out = Vec::new();
+                        while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+                            if out.len().saturating_add(chunk.len()) > MAX_FETCH_BYTES {
+                                return Err("file is too large".to_string());
+                            }
+                            out.extend_from_slice(&chunk);
+                        }
+                        Ok::<_, String>(std::sync::Arc::<[u8]>::from(out))
                     }
-                    .await
-                    .map(|b| std::sync::Arc::<[u8]>::from(b.to_vec()))
-                    .map_err(|e| e.without_url().to_string());
+                    .await;
                     em.emit(Event::Bytes { url, result });
                 });
             }

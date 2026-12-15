@@ -26,7 +26,7 @@ const ORIGIN: &str = "https://rustcord.localhost";
 pub const PARENT_HOST: &str = "rustcord.localhost";
 /// How long a webview nobody plays in is kept (hidden) for the next play:
 /// building one is the slow part of starting a player, but it holds memory.
-pub const KEEP_WARM: Duration = Duration::from_secs(120);
+pub const KEEP_WARM: Duration = Duration::from_secs(30);
 
 /// What the chat asked to play: (message, embed index).
 pub type Key = (Id, usize);
@@ -69,7 +69,7 @@ const SPOTIFY_AUTOPLAY: &str = "const f=document.getElementById('f'),sp='https:/
 
 fn page(src: &str, bg: egui::Color32) -> String {
     format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><style>html,body{{margin:0;height:100%;background:rgb({},{},{});overflow:hidden}}iframe{{position:absolute;border:0;left:0;top:0;width:100vw;height:100vh}}</style></head><body><iframe id="f" src="{}" allow="autoplay; fullscreen; encrypted-media; clipboard-write; picture-in-picture" allowfullscreen sandbox="allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts allow-presentation"></iframe><script>document.addEventListener('fullscreenchange',()=>window.ipc.postMessage(document.fullscreenElement?'fs1':'fs0'));{SPOTIFY_AUTOPLAY}</script></body></html>"#,
+        r#"<!doctype html><html><head><meta charset="utf-8"><style>html,body{{margin:0;height:100%;background:rgb({},{},{});overflow:hidden}}iframe{{position:absolute;border:0;left:0;top:0;width:100vw;height:100vh}}</style></head><body><iframe id="f" src="{}" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen sandbox="allow-forms allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts allow-presentation"></iframe><script>document.addEventListener('fullscreenchange',()=>window.ipc.postMessage(document.fullscreenElement?'fs1':'fs0'));{SPOTIFY_AUTOPLAY}</script></body></html>"#,
         bg.r(),
         bg.g(),
         bg.b(),
@@ -169,15 +169,12 @@ impl EmbedView {
         Ok(Self { view, _context: context, html, loads: 0, playing: None, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None })
     }
 
-    /// A hidden webview on the blank page, made ahead of a likely click.
-    pub fn warm(parent: &impl HasWindowHandle) -> Result<Self, String> {
-        Self::create(parent, blank(), egui::Color32::BLACK, [0, 0, 640, 360])
-    }
-
     /// Open a player for `src` (an https iframe URL), to be put over `rect`.
     pub fn open(parent: &impl HasWindowHandle, key: Key, channel: Id, src: &str, bg: egui::Color32, rect: egui::Rect, ppp: f32) -> Result<Self, String> {
-        if !src.starts_with("https://") {
-            return Err("This player's address isn't secure (https).".into());
+        let parsed = url::Url::parse(src).map_err(|_| "This player's address isn't valid.".to_string())?;
+        let host = parsed.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+        if parsed.scheme() != "https" || host == PARENT_HOST || !allowed_player_host(&host) {
+            return Err("This player's address isn't allowed.".into());
         }
         let mut v = Self::create(parent, page(src, bg), bg, physical(rect, ppp))?;
         v.playing = Some((key, channel));
@@ -186,8 +183,10 @@ impl EmbedView {
 
     /// Play `src` in this (kept) webview instead of whatever it showed.
     pub fn play(&mut self, key: Key, channel: Id, src: &str, bg: egui::Color32) -> Result<(), String> {
-        if !src.starts_with("https://") {
-            return Err("This player's address isn't secure (https).".into());
+        let parsed = url::Url::parse(src).map_err(|_| "This player's address isn't valid.".to_string())?;
+        let host = parsed.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+        if parsed.scheme() != "https" || host == PARENT_HOST || !allowed_player_host(&host) {
+            return Err("This player's address isn't allowed.".into());
         }
         let _ = self.view.set_background_color((bg.r(), bg.g(), bg.b(), 255));
         self.load(page(src, bg));
@@ -293,14 +292,41 @@ impl EmbedView {
     fn set_region(&self, _region: Option<[i32; 4]>) {}
 }
 
+/// Hosts allowed inside the embed player iframe (never arbitrary origins or our own wrapper).
+fn allowed_player_host(host: &str) -> bool {
+    const EXACT: [&str; 17] = [
+        "www.youtube.com",
+        "youtube.com",
+        "www.youtube-nocookie.com",
+        "player.twitch.tv",
+        "clips.twitch.tv",
+        "www.tiktok.com",
+        "w.soundcloud.com",
+        "player.vimeo.com",
+        "open.spotify.com",
+        "embed.music.apple.com",
+        "streamable.com",
+        "www.dailymotion.com",
+        "geo.dailymotion.com",
+        "medal.tv",
+        "coub.com",
+        "www.loom.com",
+        "bandcamp.com",
+    ];
+    EXACT.contains(&host) || host.ends_with(".bandcamp.com")
+}
+
 /// The iframe address for an embed's video, with the provider's parameters
 /// the way Discord adds them (autoplay; Twitch's `parent`).
 pub fn player_src(provider: Option<&str>, video_url: &str) -> Option<String> {
     let mut u = url::Url::parse(video_url).ok()?;
-    if u.scheme() != "https" {
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() || u.port().is_some() {
         return None;
     }
-    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let host = u.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    if host == PARENT_HOST || !allowed_player_host(&host) {
+        return None;
+    }
     let set = |u: &mut url::Url, add: &[(&str, &str)], strip: &[&str]| {
         let kept: Vec<(String, String)> =
             u.query_pairs().filter(|(k, _)| !strip.contains(&k.as_ref()) && !add.iter().any(|(a, _)| a == k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();

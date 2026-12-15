@@ -16,9 +16,9 @@ use crate::{
     PlaybackFrame,
     crypto::{Dave, Encryption, H264_PAYLOAD_TYPE, Identity, MAX_PACKET, MODE, RTX_PAYLOAD_TYPE},
     transport::{
-        PEER_GRACE, UdpFailures, acknowledges, discovery, discovery_request, id, json_send,
-        negotiation_timeout, number, open_socket, public_ip, send, tls_connector,
-        transient_receive, transition, udp_keepalive,
+        PEER_GRACE, UdpFailures, acknowledges, close_reason, connect, discovery, discovery_request,
+        id, json_send, negotiation_timeout, number, public_ip, resumable_close, send,
+        tls_connector, transient_receive, transition, udp_keepalive,
     },
     video_receive::{
         DecoderQueue, Encoded, Receivers, VideoSink, pli, remove as remove_decoder, retain_sources,
@@ -39,7 +39,7 @@ use std::{
 };
 use tokio::{
     net::UdpSocket,
-    time::{Instant, MissedTickBehavior, timeout},
+    time::{Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
@@ -435,10 +435,7 @@ pub(crate) async fn run_stream(
         .map(|video| StreamReady::new(video.ready.clone()));
     let tls = tls_connector()?;
     emit(StreamStatus::Connecting);
-    let mut ws = timeout(Duration::from_secs(15), open_socket(&url, &tls))
-        .await
-        .map_err(|_| "Stream connection timed out")?
-        .map_err(|_| "Stream connection failed")?;
+    let mut ws = connect(&url, &tls, "Stream connection failed", "Stream connection timed out").await?;
     // Only stream-scoped credentials go to this validated endpoint.
     json_send(
         &mut ws,
@@ -471,7 +468,7 @@ pub(crate) async fn run_stream(
     let mut rate = crate::video::Rate::new(
         video
             .as_ref()
-            .map_or(250_000, |video| video.settings.bit_rate()),
+            .map_or(250_000, |video| video.current_settings().bit_rate()),
         Instant::now(),
     );
     let mut heartbeat_ms = None;
@@ -481,6 +478,9 @@ pub(crate) async fn run_stream(
     let mut missed_acks = 0u8;
     let mut awaiting_ack = None;
     let mut seq_ack = -1i64;
+    let mut reconnect: Option<&'static str> = None;
+    let mut resuming = false;
+    let mut resume_attempts = 0u8;
     let mut deadline = Some(Instant::now() + Duration::from_secs(90));
     let mut announced = false;
     let mut waiting_announced = false;
@@ -494,12 +494,45 @@ pub(crate) async fn run_stream(
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
+        if let Some(reason) = reconnect.take() {
+            if encryption.is_none() || resume_attempts >= 3 {
+                log::warn!("stream: giving up after {resume_attempts} resume attempts: {reason}");
+                return Err(reason);
+            }
+            resume_attempts += 1;
+            resuming = true;
+            announced = false;
+            waiting_announced = false;
+            awaiting_keyframe = true;
+            invalidate_stream(&mut video, &mut share_audio);
+            outgoing.clear();
+            history.clear();
+            outgoing_keyframe = false;
+            deadline = Some(Instant::now() + Duration::from_secs(30));
+            heartbeat_ms = None;
+            awaiting_ack = None;
+            missed_acks = 0;
+            emit(StreamStatus::Securing);
+            log::warn!("stream: reconnecting (attempt {resume_attempts}): {reason}");
+            ws = connect(&url, &tls, "Stream resume failed", "Stream resume timed out").await?;
+            json_send(
+                &mut ws,
+                json!({"op":7,"d":{
+                    "server_id":credentials.server.to_string(),
+                    "session_id":credentials.session.as_str(),
+                    "token":credentials.token.as_str(),
+                    "seq_ack":seq_ack
+                }}),
+            )
+            .await?;
+        }
         // A transition must discard the rest of an access unit encrypted with the old
         // epoch before any further packet is sent, including between paced batches.
         if !announced
             || !dave.ready
             || dave.transitioning()
             || !dave.session.is_ready()
+            || resuming
             || video
                 .as_ref()
                 .is_none_or(|video| !video.ready.load(Ordering::Acquire))
@@ -508,7 +541,7 @@ pub(crate) async fn run_stream(
             history.clear();
             outgoing_keyframe = false;
         }
-        if !announced || !dave.ready || dave.transitioning() || !dave.session.is_ready() {
+        if !announced || !dave.ready || dave.transitioning() || !dave.session.is_ready() || resuming {
             mixer.clear();
             sync.clear();
             if playout.clear() {
@@ -597,7 +630,7 @@ pub(crate) async fn run_stream(
                 let now = Instant::now();
                 history.expire(now);
                 if deadline.is_some_and(|at| now >= at) {
-                    return Err(negotiation_timeout(heartbeat_ms.is_some(), udp.is_some(), encryption.is_some(), &dave, false));
+                    return Err(negotiation_timeout(heartbeat_ms.is_some(), udp.is_some(), encryption.is_some(), &dave, resuming));
                 }
                 if discovering {
                     if now >= discovery_deadline {
@@ -617,19 +650,23 @@ pub(crate) async fn run_stream(
                     if awaiting_ack.is_some() {
                         missed_acks += 1;
                         if missed_acks >= 2 {
-                            return Err("Discord stream heartbeat was not acknowledged");
+                            reconnect = Some("Discord stream heartbeat was not acknowledged");
+                            continue;
                         }
                     }
                     heartbeat_nonce = heartbeat_nonce.wrapping_add(1);
-                    json_send(&mut ws, json!({"op":3,"d":{"t":heartbeat_nonce,"seq_ack":seq_ack}})).await?;
+                    if json_send(&mut ws, json!({"op":3,"d":{"t":heartbeat_nonce,"seq_ack":seq_ack}})).await.is_err() {
+                        reconnect = Some("Stream heartbeat send failed");
+                        continue;
+                    }
                     awaiting_ack = Some(heartbeat_nonce);
                     heartbeat_sent = now;
                     heartbeat_at = now + Duration::from_millis(interval);
                 }
-                if secured_at.is_some_and(|at| now >= at + PEER_GRACE) && !discovering && dave.should_wait_for_peer() {
+                if secured_at.is_some_and(|at| now >= at + PEER_GRACE) && !discovering && !resuming && dave.should_wait_for_peer() {
                     dave.enter_sole_member_waiting()?;
                 }
-                let waiting = dave.waiting && !dave.transitioning() && encryption.is_some() && !discovering;
+                let waiting = dave.waiting && !dave.transitioning() && encryption.is_some() && !discovering && !resuming;
                 if waiting {
                     deadline = None;
                 }
@@ -637,7 +674,7 @@ pub(crate) async fn run_stream(
                     emit(if waiting { StreamStatus::WaitingForPeer } else { StreamStatus::Securing });
                     waiting_announced = waiting;
                 }
-                let secure = dave.ready && dave.session.is_ready() && !dave.transitioning() && encryption.is_some() && !discovering;
+                let secure = dave.ready && dave.session.is_ready() && !dave.transitioning() && encryption.is_some() && !discovering && !resuming;
                 // A rekey can begin after initial readiness cleared the allocation deadline.
                 if !secure && !waiting {
                     deadline.get_or_insert(now + Duration::from_secs(30));
@@ -648,17 +685,28 @@ pub(crate) async fn run_stream(
                 if secure && !announced {
                     invalidate_stream(&mut video, &mut share_audio);
                     if let Some(video) = &video {
-                        if let Some(event) = soundshare_announcement(&mut share_audio, audio_ssrc) {
-                            json_send(&mut ws, event).await?;
+                        if let Some(event) = soundshare_announcement(&mut share_audio, audio_ssrc)
+                            && json_send(&mut ws, event).await.is_err()
+                        {
+                            reconnect = Some("Stream signaling send failed");
+                            continue;
                         }
-                        let streams = json!([{"type":"video","rid":"100","ssrc":video_ssrc,"active":true,"quality":100,"rtx_ssrc":rtx_ssrc,"max_bitrate":video.settings.bit_rate(),"max_framerate":video.settings.fps,"max_resolution":{"type":"fixed","width":video.settings.width,"height":video.settings.height}}]);
-                        json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":rtx_ssrc,"streams":streams}})).await?;
+                        let current_settings = video.current_settings();
+                        let streams = json!([{"type":"video","rid":"100","ssrc":video_ssrc,"active":true,"quality":100,"rtx_ssrc":rtx_ssrc,"max_bitrate":current_settings.bit_rate(),"max_framerate":current_settings.fps,"max_resolution":{"type":"fixed","width":current_settings.width,"height":current_settings.height}}]);
+                        if json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":rtx_ssrc,"streams":streams}})).await.is_err() {
+                            reconnect = Some("Stream signaling send failed");
+                            continue;
+                        }
                         awaiting_keyframe = true;
                         video.keyframe.store(true, Ordering::Release);
                         video.ready.store(true, Ordering::Release);
                     } else {
-                        json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})).await?;
-                        json_send(&mut ws, json!({"op":15,"d":{"any":100}})).await?;
+                        if json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})).await.is_err()
+                            || json_send(&mut ws, json!({"op":15,"d":{"any":100}})).await.is_err()
+                        {
+                            reconnect = Some("Stream signaling send failed");
+                            continue;
+                        }
                         next_sink_wants = now + SINK_WANTS_INTERVAL;
                         emit(StreamStatus::Ready);
                     }
@@ -670,6 +718,25 @@ pub(crate) async fn run_stream(
                     awaiting_keyframe = true;
                     invalidate_stream(&mut video, &mut share_audio);
                     emit(StreamStatus::Securing);
+                }
+                if secure
+                    && announced
+                    && let Some(video) = video.as_mut()
+                    && let Some(new_settings) = video.take_reannounce()
+                {
+                    rate = crate::video::Rate::new(new_settings.bit_rate(), now);
+                    video.bitrate.store(new_settings.bit_rate(), Ordering::Release);
+                    if !new_settings.audio
+                        && let Some(shared) = share_audio.as_mut()
+                    {
+                        shared.clear();
+                    }
+                    let streams = json!([{"type":"video","rid":"100","ssrc":video_ssrc,"active":true,"quality":100,"rtx_ssrc":rtx_ssrc,"max_bitrate":new_settings.bit_rate(),"max_framerate":new_settings.fps,"max_resolution":{"type":"fixed","width":new_settings.width,"height":new_settings.height}}]);
+                    if json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":rtx_ssrc,"streams":streams}})).await.is_err() {
+                        reconnect = Some("Stream signaling send failed");
+                        continue;
+                    }
+                    video.keyframe.store(true, Ordering::Release);
                 }
                 if let Some(audio) = &audio {
                     if now.saturating_duration_since(receive_tick) >= Duration::from_millis(80) {
@@ -713,7 +780,10 @@ pub(crate) async fn run_stream(
                 // A viewer's subscription lapses silently and video stops with no loss to
                 // observe; refresh the sink wants while watching, and sooner while stalled.
                 if secure && announced && video.is_none() && now >= next_sink_wants {
-                    json_send(&mut ws, json!({"op":15,"d":{"any":100}})).await?;
+                    if json_send(&mut ws, json!({"op":15,"d":{"any":100}})).await.is_err() {
+                        reconnect = Some("Stream sink-wants send failed");
+                        continue;
+                    }
                     next_sink_wants = now + if stalled { SINK_WANTS_STALLED_INTERVAL } else { SINK_WANTS_INTERVAL };
                 }
                 if secure && announced && video.is_none() && now >= next_receive_report {
@@ -751,7 +821,10 @@ pub(crate) async fn run_stream(
                 {
                     if !shared.speaking {
                         shared.encoder.reset_state().map_err(|_| "Stream audio encoder reset failed")?;
-                        json_send(&mut ws, json!({"op":5,"d":{"speaking":2,"delay":0,"ssrc":audio_ssrc}})).await?;
+                        if json_send(&mut ws, json!({"op":5,"d":{"speaking":2,"delay":0,"ssrc":audio_ssrc}})).await.is_err() {
+                            reconnect = Some("Stream audio announcement failed");
+                            continue;
+                        }
                         shared.speaking = true;
                     }
                     let length = shared.encoder.encode_float(&frame, &mut audio_encoded).map_err(|_| "Stream audio encoding failed")?;
@@ -889,8 +962,30 @@ pub(crate) async fn run_stream(
             }
             event = ws.next() => {
                 let event = match event {
+                    Some(Ok(Message::Close(frame)))
+                        if frame.as_ref().is_none_or(|f| resumable_close(u16::from(f.code))) =>
+                    {
+                        let code = frame.as_ref().map(|f| u16::from(f.code));
+                        log::warn!("stream: websocket closed (code {code:?}), will resume");
+                        reconnect = Some("Discord stream connection closed");
+                        continue;
+                    }
+                    Some(Ok(Message::Close(Some(frame)))) => {
+                        let code = u16::from(frame.code);
+                        log::warn!("stream: websocket closed fatally (code {code})");
+                        return Err(close_reason(code));
+                    }
                     Some(Ok(event)) => event,
-                    _ => return Err("Discord stream connection lost"),
+                    Some(Err(err)) => {
+                        log::warn!("stream: websocket read error: {err}");
+                        reconnect = Some("Discord stream connection lost");
+                        continue;
+                    }
+                    None => {
+                        log::warn!("stream: websocket ended (EOF)");
+                        reconnect = Some("Discord stream connection lost");
+                        continue;
+                    }
                 };
                 if signal_window.elapsed() > Duration::from_secs(1) {
                     signal_window = Instant::now();
@@ -923,7 +1018,18 @@ pub(crate) async fn run_stream(
                                     }
                                     awaiting_ack = None;
                                     missed_acks = 0;
+                                    if !resuming {
+                                        resume_attempts = 0;
+                                    }
                                 }
+                            }
+                            9 => {
+                                if !resuming {
+                                    return Err("Unexpected stream resumption");
+                                }
+                                log::info!("stream: session resumed");
+                                resuming = false;
+                                deadline = None;
                             }
                             2 => {
                                 if udp.is_some() {

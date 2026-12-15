@@ -80,16 +80,37 @@ impl QuestVideo {
                 }
                 ctx2.request_repaint();
             };
-            // Download (the clips are a few tens of MB).
-            let bytes = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt.block_on(async {
-                    let r = reqwest::get(&url).await.and_then(|r| r.error_for_status());
-                    match r {
-                        Ok(r) => r.bytes().await.map_err(|e| e.to_string()),
+            // Download (HTTPS only, capped at 128 MB).
+            const MAX_QUEST_VIDEO: usize = 128 * 1024 * 1024;
+            let bytes = match url::Url::parse(&url) {
+                Ok(u) if u.scheme() == "https" && u.username().is_empty() && u.password().is_none() => {
+                    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        Ok(rt) => rt.block_on(async {
+                            let client = reqwest::Client::builder()
+                                .timeout(std::time::Duration::from_secs(120))
+                                .redirect(discord::http::https_only_redirects())
+                                .build()
+                                .map_err(|e| e.to_string())?;
+                            let mut r = client.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
+                            if r.content_length().is_some_and(|n| n > MAX_QUEST_VIDEO as u64) {
+                                return Err("video is too large".to_string());
+                            }
+                            let mut buf = Vec::new();
+                            while let Some(chunk) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
+                                if st.load(Ordering::Relaxed) {
+                                    return Err("cancelled".to_string());
+                                }
+                                if buf.len().saturating_add(chunk.len()) > MAX_QUEST_VIDEO {
+                                    return Err("video is too large".to_string());
+                                }
+                                buf.extend_from_slice(&chunk);
+                            }
+                            Ok(buf)
+                        }),
                         Err(e) => Err(e.to_string()),
                     }
-                }),
-                Err(e) => Err(e.to_string()),
+                }
+                _ => Err("only HTTPS videos can be played".to_string()),
             };
             let bytes = match bytes {
                 Ok(b) => b,

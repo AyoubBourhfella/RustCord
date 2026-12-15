@@ -31,9 +31,20 @@ pub enum TrayAction {
 }
 
 #[cfg(windows)]
-pub use win::{is_foreground, notify, remove, round_corners, set_badge, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus};
+pub use win::{
+    hide_window_to_tray, is_foreground, notify, remove, restore_rect_before_exit, restore_window_from_tray,
+    round_corners, set_badge, set_window_icons, start, system_animations, system_high_contrast,
+    system_light_theme, take_keyboard_focus,
+};
 #[cfg(target_os = "linux")]
 pub use linux::{remove, start};
+
+#[cfg(not(windows))]
+pub fn hide_window_to_tray(_: isize) {}
+#[cfg(not(windows))]
+pub fn restore_window_from_tray(_: isize) {}
+#[cfg(not(windows))]
+pub fn restore_rect_before_exit(_: isize) {}
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn start(_: eframe::egui::Context) -> Option<Receiver<TrayAction>> {
@@ -217,7 +228,7 @@ mod win {
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -454,12 +465,20 @@ mod win {
         }
     }
 
-    /// Windows 11 rounds a frameless window's corners only when asked.
+    /// Windows 11 rounds a frameless window's corners, enables immersive dark mode, and sets a dark class brush.
     pub fn round_corners(hwnd: isize) {
         use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+        use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
         let pref = DWMWCP_ROUND;
+        let dark: i32 = 1;
         unsafe {
             DwmSetWindowAttribute(hwnd as HWND, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &pref as *const _ as *const core::ffi::c_void, std::mem::size_of_val(&pref) as u32);
+            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+            DwmSetWindowAttribute(hwnd as HWND, 20, &dark as *const _ as *const core::ffi::c_void, std::mem::size_of_val(&dark) as u32);
+            let brush = CreateSolidBrush(0x00221f1e);
+            if !brush.is_null() {
+                SetClassLongPtrW(hwnd as HWND, GCLP_HBRBACKGROUND, brush as _);
+            }
         }
     }
 
@@ -576,9 +595,9 @@ mod win {
     /// exported by ordinal, so looked up at run time; older Windows keeps
     /// light menus.
     unsafe fn dark_menus(hwnd: HWND) {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
         let name = wide("uxtheme.dll");
-        let ux = LoadLibraryW(name.as_ptr());
+        let ux = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if ux.is_null() {
             return;
         }
@@ -619,5 +638,116 @@ mod win {
             DispatchMessageW(&msg);
         }
         TRAY_HWND.store(0, Ordering::Release);
+    }
+
+    static SAVED_WINDOW: OnceLock<Mutex<Option<(i32, i32, i32, i32, bool, isize)>>> = OnceLock::new();
+
+    /// Hide the main window from the taskbar & Alt+Tab by making it an off-screen
+    /// `WS_EX_TOOLWINDOW` instead of `SW_HIDE`, so eframe's event loop stays live for
+    /// tray clicks, global hotkeys, music playback, and overlay updates.
+    pub fn hide_window_to_tray(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        let slot = SAVED_WINDOW.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            if guard.is_some() {
+                return;
+            }
+            unsafe {
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                let got_wp = GetWindowPlacement(hwnd, &mut wp) != 0;
+                let was_max = IsZoomed(hwnd) != 0 || (got_wp && wp.showCmd == SW_SHOWMAXIMIZED as u32);
+                let mut rc: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut rc);
+                let norm = if got_wp && (wp.rcNormalPosition.right - wp.rcNormalPosition.left) > 100 {
+                    wp.rcNormalPosition
+                } else {
+                    rc
+                };
+                let (x, y, w, h) = (
+                    norm.left,
+                    norm.top,
+                    (norm.right - norm.left).max(400),
+                    (norm.bottom - norm.top).max(300),
+                );
+                let prev_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                *guard = Some((x, y, w, h, was_max, prev_ex));
+
+                ShowWindow(hwnd, SW_HIDE);
+                let next_ex = (prev_ex & !(WS_EX_APPWINDOW as isize))
+                    | (WS_EX_TOOLWINDOW as isize)
+                    | (WS_EX_NOACTIVATE as isize);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    -20000,
+                    -20000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    /// Restore the main window from the notification area back to its normal geometry.
+    pub fn restore_window_from_tray(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        let saved = SAVED_WINDOW.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|mut g| g.take());
+        let Some((x, y, w, h, was_max, prev_ex)) = saved else {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return;
+        };
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, prev_ex);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+            ShowWindow(hwnd, if was_max { SW_MAXIMIZE } else { SW_RESTORE });
+            SetForegroundWindow(hwnd);
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 1);
+        }
+    }
+
+    /// Restore the saved normal window rect cleanly on exit so eframe does not persist `-32000`.
+    pub fn restore_rect_before_exit(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        let saved = SAVED_WINDOW.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|mut g| g.take());
+        if let Some((x, y, w, h, _, prev_ex)) = saved {
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, prev_ex);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
     }
 }

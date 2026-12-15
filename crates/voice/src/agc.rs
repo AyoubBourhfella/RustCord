@@ -49,10 +49,23 @@ impl Default for Agc {
 
 impl Agc {
     /// Raises `frame` in place; returns the gain it ended on, in dB.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply(&mut self, frame: &mut Frame) -> f32 {
+        self.apply_with_vad(frame, None)
+    }
+
+    /// Raises `frame` in place using optional neural-VAD speech confirmation (`Some(true)` =
+    /// speech, `Some(false)` = hold gain steady across noise/clicks/pauses, `None` = fall
+    /// back to energy-above-floor detection); returns the gain it ended on, in dB.
+    pub fn apply_with_vad(&mut self, frame: &mut Frame, speech_active: Option<bool>) -> f32 {
         let level = crate::activity::level_db(frame);
         self.floor_db = level.min(self.floor_db + FLOOR_RISE_DB);
-        if level > QUIETEST_SPEECH_DB && level > self.floor_db + SPEECH_ABOVE_FLOOR_DB {
+        let is_speech = match speech_active {
+            Some(true) => level > QUIETEST_SPEECH_DB,
+            Some(false) => false,
+            None => level > QUIETEST_SPEECH_DB && level > self.floor_db + SPEECH_ABOVE_FLOOR_DB,
+        };
+        if is_speech {
             let speech = self.speech_db.map_or(level, |speech| speech + (level - speech) * 0.05);
             self.speech_db = Some(speech);
             let step = if self.speech_frames < START_FRAMES { START_DB } else { RISE_DB };

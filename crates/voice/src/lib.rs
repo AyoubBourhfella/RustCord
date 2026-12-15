@@ -40,6 +40,7 @@ mod audio;
 mod ogg_opus;
 mod capture;
 mod crypto;
+mod denoise;
 mod echo;
 mod health;
 mod jitter;
@@ -81,12 +82,15 @@ use tokio::sync::{oneshot, watch};
 use transport::{Controls, Credentials, Status};
 use zeroize::Zeroizing;
 
-pub use audio::call_input_level_db;
+pub use audio::{
+    call_input_level_db, clear_music_pcm, inject_soundboard_pcm, music_pcm_active, push_music_pcm, set_music_call_volume,
+    soundboard_pcm_active, stop_soundboard_pcm,
+};
 pub use ogg_opus::decode_ogg_opus;
 pub(crate) use presentation::{PlaybackFrame, Presentation};
 pub use settings::{
-    AudioDevice, AudioDevices, AudioSettings, MicTest, audio_devices, audio_settings,
-    set_audio_settings, set_push_to_talk, set_video_hardware_acceleration,
+    AudioDevice, AudioDevices, AudioSettings, MicTest, NoiseSuppressionMode, audio_devices,
+    audio_settings, set_audio_settings, set_push_to_talk, set_video_hardware_acceleration,
 };
 
 /// The browser user agent voice sockets open with (the app's, set once at
@@ -551,6 +555,16 @@ impl VoiceHandle {
     }
 }
 
+/// Inputs for the built-in 2-image reactive virtual camera (idle + talking PNGTuber loop).
+pub struct ReactiveCameraConfig {
+    pub width: u32,
+    pub height: u32,
+    pub idle_bgra: Vec<u8>,
+    pub talking_bgra: Vec<u8>,
+    pub talking: Arc<AtomicBool>,
+    pub interval_ms: Arc<std::sync::atomic::AtomicU32>,
+}
+
 /// An open camera: capturing, with a local preview. Dropping it closes the camera.
 /// On its own it only previews (the settings' camera test); [`VoiceHandle::set_camera`]
 /// sends it to the call.
@@ -585,6 +599,31 @@ impl Camera {
             let _ = (device, wake);
             Err("Cameras are available on Windows only".into())
         }
+    }
+
+    /// Open the 2-image reactive virtual camera (idle + talking loop triggered by `cfg.talking`).
+    pub fn open_reactive(
+        cfg: ReactiveCameraConfig,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Camera, String> {
+        let preview = video_receive::Output::new(wake);
+        let preview_wanted = Arc::new(AtomicBool::new(true));
+        let source = screen::ReactiveSource {
+            width: cfg.width,
+            height: cfg.height,
+            idle_bgra: cfg.idle_bgra,
+            talking_bgra: cfg.talking_bgra,
+            talking: cfg.talking,
+            interval_ms: cfg.interval_ms,
+        };
+        let (worker, video) =
+            screen::Worker::start_reactive(source, preview.clone(), preview_wanted.clone())?;
+        Ok(Camera {
+            _worker: worker,
+            preview,
+            preview_wanted,
+            video: Mutex::new(Some(video)),
+        })
     }
     /// The latest picture (cheap: a shared picture), at most 15 new ones per second and
     /// only while this is being read.
@@ -834,6 +873,27 @@ impl StreamHandle {
         self.inner.stopper.stop();
         self.inner.stop_worker();
     }
+    /// Change screen source, resolution, FPS, or audio while staying live (no disconnect).
+    pub fn reconfigure(
+        &self,
+        source: ScreenSource,
+        quality: StreamQuality,
+        with_audio: bool,
+    ) -> Result<(), &'static str> {
+        let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
+        let size = screen::source_size(id)?;
+        let settings = screen::Settings::new(id, size, quality, with_audio)?;
+        let guard = self
+            .inner
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(worker) = guard.as_ref() else {
+            return Err("Stream is still starting");
+        };
+        worker.reconfigure(settings)
+    }
+
     /// The latest captured frame, downscaled to at most 1280 wide (cheap: a shared picture).
     /// Previews are rendered only while this is being read, at most 15 per second.
     pub fn preview(&self) -> Option<VideoFrame> {

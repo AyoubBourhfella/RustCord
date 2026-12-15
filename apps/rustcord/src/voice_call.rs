@@ -158,6 +158,34 @@ fn endpoint_name(endpoint: &str) -> String {
     host.strip_suffix(".discord.media").unwrap_or(host).to_string()
 }
 
+/// Aggressiveness level for microphone noise suppression when Voice Isolation is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseSuppressionStrength {
+    Balanced,
+    #[default]
+    High,
+    Maximum,
+}
+
+impl NoiseSuppressionStrength {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::High => "High",
+            Self::Maximum => "Maximum",
+        }
+    }
+
+    pub fn to_voice(self) -> voice::NoiseSuppressionMode {
+        match self {
+            Self::Balanced => voice::NoiseSuppressionMode::Balanced,
+            Self::High => voice::NoiseSuppressionMode::High,
+            Self::Maximum => voice::NoiseSuppressionMode::Maximum,
+        }
+    }
+}
+
 /// Voice & Video choices, saved in `<config>/voice.json` (per device, like Discord's).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -174,6 +202,9 @@ pub struct VoicePrefs {
     pub output_volume: f32,
     /// Input profile: Voice Isolation (noise suppression) or Studio (none).
     pub voice_isolation: bool,
+    /// Aggressiveness level when `voice_isolation` is enabled.
+    #[serde(default)]
+    pub noise_suppression_mode: NoiseSuppressionStrength,
     /// Input Profile → Custom's "Automatic Gain Control"; the other profiles decide it
     /// (on with Voice Isolation, off in Studio), as in Discord.
     pub automatic_gain_control: bool,
@@ -211,6 +242,14 @@ pub struct VoicePrefs {
     pub always_preview_video: bool,
     /// "Video Hardware Acceleration": streams and cameras encoded and decoded on the GPU.
     pub video_hardware_acceleration: bool,
+    /// Built-in 2-image reactive camera (PNGTuber): custom idle image path.
+    pub virtual_cam_idle: Option<String>,
+    /// Built-in 2-image reactive camera (PNGTuber): custom talking image path.
+    pub virtual_cam_talking: Option<String>,
+    /// Discord User ID whose speaking drives the reactive camera (empty = yourself).
+    pub virtual_cam_user_id: String,
+    /// Milliseconds per alternating idle <-> talking frame while speaking.
+    pub virtual_cam_interval_ms: u32,
 }
 
 impl Default for VoicePrefs {
@@ -224,6 +263,7 @@ impl Default for VoicePrefs {
             input_volume: 100.0,
             output_volume: 100.0,
             voice_isolation: true,
+            noise_suppression_mode: NoiseSuppressionStrength::High,
             automatic_gain_control: true,
             echo_cancellation: true,
             listen_to_mic: false,
@@ -242,6 +282,10 @@ impl Default for VoicePrefs {
             camera_device_name: None,
             always_preview_video: false,
             video_hardware_acceleration: true,
+            virtual_cam_idle: None,
+            virtual_cam_talking: None,
+            virtual_cam_user_id: String::new(),
+            virtual_cam_interval_ms: 150,
         }
     }
 }
@@ -254,6 +298,7 @@ impl VoicePrefs {
             input_volume: self.input_volume / 100.0,
             output_volume: self.output_volume / 100.0,
             voice_isolation: self.voice_isolation,
+            noise_suppression_mode: self.noise_suppression_mode.to_voice(),
             echo_cancellation: if self.custom_profile { self.echo_cancellation } else { self.voice_isolation },
             automatic_gain_control: if self.custom_profile { self.automatic_gain_control } else { self.voice_isolation },
             listen_to_mic: self.listen_to_mic,
@@ -411,6 +456,13 @@ impl VoiceUi {
         }
     }
 
+    pub fn set_noise_suppression_mode(&mut self, mode: NoiseSuppressionStrength) {
+        if self.prefs.noise_suppression_mode != mode {
+            self.prefs.noise_suppression_mode = mode;
+            self.changed();
+        }
+    }
+
     pub fn set_sounds(&mut self, on: bool) {
         if self.prefs.sounds != on {
             self.prefs.sounds = on;
@@ -449,9 +501,9 @@ impl RustCord {
         wanted.min(limit).max(8_000)
     }
 
-    /// Discord's voice cue for `cue`, if sounds are on.
+    /// Discord's voice cue for `cue`, if voice sounds are on.
     pub fn voice_cue(&mut self, cue: crate::audio::Cue) {
-        if self.voice_ui.prefs.sounds && self.prefs.sounds_allowed() && !self.prefs.muted_cues.iter().any(|c| c == cue.name()) {
+        if self.voice_ui.prefs.sounds && !self.prefs.sounds_off && !self.prefs.muted_cues.iter().any(|c| c == cue.name()) {
             self.audio.cue(cue, self.voice_ui.prefs.output_volume / 100.0);
         }
     }
@@ -736,6 +788,7 @@ impl RustCord {
         }
         log::info!("voice: joining channel {channel} (mute {} deaf {})", self.self_mute, self.self_deaf);
         self.backend.send(Command::VoiceState { guild, channel: Some(channel), mute: self.self_mute, deaf: self.self_deaf });
+        self.ensure_soundboard_metadata();
     }
 
     /// Show the call you're in: the voice channel's page (a DM call shows the DM).
@@ -748,6 +801,7 @@ impl RustCord {
     pub fn leave_voice(&mut self) {
         self.ring_when_connected = None;
         self.camera_when_connected = None;
+        self.soundboard.active_effects.clear();
         self.end_streams();
         let Some(v) = self.voice.take() else { return };
         log::info!("voice: leaving channel {}", v.channel);
@@ -1015,6 +1069,7 @@ impl RustCord {
                 } else {
                     v.speaking.remove(&user_id);
                 }
+                self.sync_reactive_camera_speaking();
             }
             voice::VoiceEvent::Ping(ms) => {
                 v.ping = Some(ms);
@@ -1131,7 +1186,11 @@ impl RustCord {
         if !iso_on {
             ui.painter().line_segment([iso.center() + vec2(-8.0, -8.0), iso.center() + vec2(8.0, 8.0)], Stroke::new(2.0_f32, ic));
         }
-        let tip = if iso_on { "Voice Isolation: on (click for Studio, no processing)" } else { "Voice Isolation: off (click to cut background noise)" };
+        let tip = if iso_on {
+            format!("Voice Isolation: {} (click for Studio, no processing)", self.voice_ui.prefs.noise_suppression_mode.label())
+        } else {
+            "Voice Isolation: off (click to cut background noise)".to_string()
+        };
         if iresp.on_hover_text(tip).clicked() {
             self.voice_ui.set_voice_isolation(!iso_on);
         }
@@ -1149,7 +1208,9 @@ impl RustCord {
         // Soundboard (Activities aren't in RustCord, so they aren't shown).
         ui.add_space(4.0);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-        let w = (row.width() - 16.0) / 3.0;
+        let live = self.go_live.is_some();
+        let cols = 4;
+        let w = (row.width() - 8.0 * (cols as f32 - 1.0)) / cols as f32;
         let cam = Rect::from_min_size(row.min, vec2(w, 32.0));
         let cr = ui.interact(cam, egui::Id::new("voice_panel_camera"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let cam_on = self.camera.on.is_some();
@@ -1161,7 +1222,6 @@ impl RustCord {
         ui.painter().text(cam.center(), Align2::CENTER_CENTER, crate::camera::CAMERA, icon_font(18.0), fg);
         let tip = if cam_on { "Turn Off Camera" } else if self.camera.pending { "Starting your camera…" } else if cam_ready { "Turn On Camera" } else { "Turn On Camera (once you're connected)" };
         let camera_clicked = cr.on_hover_text(tip).clicked() && cam_ready;
-        let live = self.go_live.is_some();
         let can_share = live || self.can_go_live();
         let share = Rect::from_min_size(pos2(cam.right() + 8.0, row.top()), vec2(w, 32.0));
         let sr = ui.interact(share, egui::Id::new("voice_panel_share"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1170,8 +1230,10 @@ impl RustCord {
         ui.painter().rect_stroke(share, 8.0, Stroke::new(1.0_f32, rgba(151, 151, 159, 10)));
         let fg = if live { Color32::WHITE } else if can_share { t.header_primary } else { t.text_muted };
         ui.painter().text(share.center(), Align2::CENTER_CENTER, crate::golive::SCREEN, icon_font(18.0), fg);
-        let tip = if live { "Stop Streaming" } else if can_share { "Share Your Screen" } else { "Share Your Screen (once you're connected)" };
-        let share_clicked = sr.on_hover_text(tip).clicked();
+        let tip = if live { "Change Stream Source / Quality · Right-click: Stop Streaming" } else if can_share { "Share Your Screen" } else { "Share Your Screen (once you're connected)" };
+        let sr_hovered = sr.on_hover_text(tip);
+        let share_clicked = sr_hovered.clicked();
+        let share_stop_clicked = sr_hovered.secondary_clicked();
         let sb = Rect::from_min_size(pos2(share.right() + 8.0, row.top()), vec2(w, 32.0));
         let br = ui.interact(sb, egui::Id::new("voice_panel_soundboard"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let sb_open = self.soundboard_open();
@@ -1182,12 +1244,40 @@ impl RustCord {
         if br.on_hover_text("Open Soundboard").clicked() {
             self.toggle_soundboard(sb);
         }
-        if share_clicked {
-            if live {
-                self.stop_go_live();
-            } else {
-                self.open_share_picker();
-            }
+        let ov = Rect::from_min_size(pos2(sb.right() + 8.0, row.top()), vec2(w, 32.0));
+        let ov_on = self.stream_overlay_visible();
+        let ov_unlocked = ov_on && !self.stream_overlay.locked;
+        let or = ui.interact(ov, egui::Id::new("voice_panel_overlay"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let ov_fill = if ov_unlocked {
+            VOICE_GREEN
+        } else if ov_on {
+            crate::ui::voice_menu::BLURPLE
+        } else {
+            crate::ui::soundboard::button_fill(false, or.hovered(), t)
+        };
+        ui.painter().rect_filled(ov, 8.0, ov_fill);
+        ui.painter().rect_stroke(ov, 8.0, Stroke::new(1.0_f32, rgba(151, 151, 159, 10)));
+        ui.painter().text(ov.center(), Align2::CENTER_CENTER, "\u{E737}", icon_font(16.0), if ov_on { Color32::WHITE } else { t.header_primary });
+        let ov_tip = if ov_unlocked {
+            "Overlay Unlocked (Left-click: Hide · Right-click: Lock · Shift+`)"
+        } else if ov_on {
+            "Voice & Stream Overlay (Left-click: Hide · Right-click: Move/Unlock · Shift+`)"
+        } else {
+            "Show Voice & Stream Overlay (Shift+` to move)"
+        };
+        let or = or.on_hover_text(ov_tip);
+        let toggle_overlay = or.clicked();
+        let toggle_overlay_lock = or.secondary_clicked();
+        if toggle_overlay {
+            self.toggle_stream_overlay();
+        }
+        if toggle_overlay_lock {
+            self.toggle_overlay_lock();
+        }
+        if share_stop_clicked && live {
+            self.stop_go_live();
+        } else if share_clicked {
+            self.open_share_picker();
         }
         if camera_clicked {
             self.toggle_camera();
@@ -1370,8 +1460,10 @@ mod tests {
     fn prefs_survive_missing_fields_and_map_to_gains() {
         let p: VoicePrefs = serde_json::from_str(r#"{"output_volume": 150}"#).unwrap();
         assert!(p.voice_isolation && p.input_device.is_none() && p.sounds);
+        assert_eq!(p.noise_suppression_mode, NoiseSuppressionStrength::High);
         let a = p.audio();
         assert_eq!((a.input_volume, a.output_volume), (1.0, 1.5));
+        assert_eq!(a.noise_suppression_mode, voice::NoiseSuppressionMode::High);
         // Echo Cancellation: on with Voice Isolation (the default), off in Studio, and
         // Custom's own switch.
         assert!(a.echo_cancellation);

@@ -16,18 +16,48 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_CONCURRENT: usize = 12;
+const MAX_CONCURRENT: usize = 6;
 const RETRY_AFTER: Duration = Duration::from_secs(30);
-/// Downloaded (still compressed) image files kept in memory.
-const BYTES_BUDGET: usize = 48 * 1024 * 1024;
-/// With a disk cache, a downloaded file is only needed until it's decoded
-/// (the texture then holds the picture); one not asked for in this long is
-/// dropped from memory and re-read from disk if it's ever needed again.
-/// (30 s: a channel's worth of pictures and clips is ~40 MB of files.)
-const BYTES_TTL: Duration = Duration::from_secs(30);
-/// Textures not drawn for this long are freed.
-const TEXTURE_TTL: Duration = Duration::from_secs(45);
-const EMOJI_TTL: Duration = Duration::from_secs(600);
+
+fn bytes_budget() -> usize {
+    match crate::ui::performance_mode() {
+        0 => 24 * 1024 * 1024,
+        1 => 12 * 1024 * 1024,
+        _ => 6 * 1024 * 1024,
+    }
+}
+
+fn bytes_ttl() -> Duration {
+    match crate::ui::performance_mode() {
+        0 => Duration::from_secs(15),
+        1 => Duration::from_secs(8),
+        _ => Duration::from_secs(4),
+    }
+}
+
+fn texture_ttl() -> Duration {
+    match crate::ui::performance_mode() {
+        0 => Duration::from_secs(60),
+        1 => Duration::from_secs(30),
+        _ => Duration::from_secs(15),
+    }
+}
+
+fn emoji_ttl() -> Duration {
+    match crate::ui::performance_mode() {
+        0 => Duration::from_secs(300),
+        1 => Duration::from_secs(120),
+        _ => Duration::from_secs(45),
+    }
+}
+
+fn decoded_ttl() -> Duration {
+    match crate::ui::performance_mode() {
+        0 => Duration::from_secs(12),
+        1 => Duration::from_secs(6),
+        _ => Duration::from_secs(3),
+    }
+}
 
 /// Windows-rendered or Discord custom emoji.
 fn is_emoji(uri: &str) -> bool {
@@ -79,22 +109,16 @@ enum Decoded {
     Failed(String),
 }
 
-/// A decoded picture is handed to the GPU the first time it is drawn and
-/// dropped here right then. One that is never drawn (it scrolled out of view
-/// while it was still decoding: a channel settling at its bottom leaves
-/// dozens, 13 MB apiece for big attachments) used to stay for good; now it
-/// goes after this long unasked-for, and is decoded again if it comes back.
-const DECODED_TTL: Duration = Duration::from_secs(12);
-
 /// The decoded-pictures cache, for [`drop_stale_decoded`].
 static DECODED: std::sync::OnceLock<Arc<Mutex<HashMap<String, Decoded>>>> = std::sync::OnceLock::new();
 
 /// Drop decoded pictures nobody has drawn or asked for lately.
 pub fn drop_stale_decoded() {
+    let ttl = decoded_ttl();
     let Some(cache) = DECODED.get() else { return };
     if let Ok(mut c) = cache.lock() {
         c.retain(|_, d| match d {
-            Decoded::Ready(_, asked) => asked.elapsed() < DECODED_TTL,
+            Decoded::Ready(_, asked) => asked.elapsed() < ttl,
             _ => true,
         });
     }
@@ -224,9 +248,38 @@ pub struct LruTextures {
     last_sweep: Mutex<Instant>,
 }
 
+static TEXTURES: std::sync::OnceLock<Arc<LruTextures>> = std::sync::OnceLock::new();
+
+/// Run scheduled texture eviction once at frame start (never mid-frame or during closing animations).
+pub fn sweep_textures(ctx: &egui::Context) {
+    if crate::ui::motion::has_ghosts() {
+        return;
+    }
+    if let Some(t) = TEXTURES.get() {
+        t.sweep(ctx);
+    }
+}
+
+/// Immediately trim stale image files, decoded buffers, idle animations, and GPU textures.
+pub fn trim_now(ctx: &egui::Context) {
+    drop_stale_files();
+    drop_stale_decoded();
+    crate::video::release_idle();
+    if let Some(t) = TEXTURES.get() {
+        if let Ok(mut last) = t.last_sweep.lock() {
+            *last = Instant::now() - Duration::from_secs(60);
+        }
+        if !crate::ui::motion::has_ghosts() {
+            t.sweep(ctx);
+        }
+    }
+}
+
 impl LruTextures {
     pub fn install(ctx: &egui::Context) {
-        ctx.add_texture_loader(Arc::new(Self { cache: Default::default(), last_sweep: Mutex::new(Instant::now()) }));
+        let loader = Arc::new(Self { cache: Default::default(), last_sweep: Mutex::new(Instant::now()) });
+        let _ = TEXTURES.set(loader.clone());
+        ctx.add_texture_loader(loader);
     }
 
     fn forget_decoded(ctx: &egui::Context, uri: &str) {
@@ -253,7 +306,7 @@ impl LruTextures {
             cache.retain(|(uri, _), tex| {
                 // Emoji are small and come back all the time (pickers,
                 // reactions): keep them much longer so pickers open at once.
-                let ttl = if is_emoji(uri) { EMOJI_TTL } else { TEXTURE_TTL };
+                let ttl = if is_emoji(uri) { emoji_ttl() } else { texture_ttl() };
                 let keep = tex.used.elapsed() < ttl;
                 if !keep {
                     if tex.frame.is_some() {
@@ -278,21 +331,11 @@ impl TextureLoader for LruTextures {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, options: egui::TextureOptions, hint: SizeHint) -> TextureLoadResult {
-        self.sweep(ctx);
         // Animations are keyed by the clip, not the frame.
         let (base, frame) = match crate::video::split_frame_uri(uri) {
             Some((b, f)) => (b, Some(f)),
             None => (uri, None),
         };
-        // Pictures are mostly drawn smaller than they are (a 72 px emoji at
-        // 20 px, a 48 px one at 22 px): give every texture mipmaps, so
-        // shrinking averages the pixels like a browser does. Plain linear
-        // filtering skips most of them, which leaves jagged, speckled edges.
-        // Not for playing clips, whose pixels are replaced on every frame.
-        let mut options = options;
-        if frame.is_none() && options.minification == egui::TextureFilter::Linear && options.mipmap_mode.is_none() {
-            options.mipmap_mode = Some(egui::TextureFilter::Linear);
-        }
         let key = (base.to_string(), options);
         let shown = {
             let mut cache = self.cache.lock().expect("textures");
@@ -387,8 +430,9 @@ impl NetImages {
             return;
         }
         *last = Instant::now();
+        let ttl = bytes_ttl();
         cache.retain(|_, e| match e {
-            Entry::Ready(_, _, used) => used.elapsed() < BYTES_TTL,
+            Entry::Ready(_, _, used) => used.elapsed() < ttl,
             _ => true,
         });
     }
@@ -429,10 +473,11 @@ static FILES: std::sync::OnceLock<Arc<Mutex<HashMap<String, Entry>>>> = std::syn
 /// swept only when another image was requested, so an idle window kept
 /// tens of MB of already-decoded files for as long as it stayed idle.
 pub fn drop_stale_files() {
+    let ttl = bytes_ttl();
     let Some(cache) = FILES.get() else { return };
     if let Ok(mut c) = cache.lock() {
         c.retain(|_, e| match e {
-            Entry::Ready(_, _, used) => used.elapsed() < BYTES_TTL,
+            Entry::Ready(_, _, used) => used.elapsed() < ttl,
             _ => true,
         });
     }
@@ -667,14 +712,15 @@ impl BytesLoader for NetImages {
                 // Keep within budget: drop the least recently used files.
                 let size = |e: &Entry| if let Entry::Ready(b, _, _) = e { b.len() } else { 0 };
                 let mut total: usize = c.values().map(size).sum();
-                if total > BYTES_BUDGET {
+                let budget = bytes_budget();
+                if total > budget {
                     let mut by_age: Vec<(Instant, String, usize)> = c
                         .iter()
                         .filter_map(|(k, e)| if let Entry::Ready(b, _, t) = e { Some((*t, k.clone(), b.len())) } else { None })
                         .collect();
                     by_age.sort_by_key(|(t, _, _)| *t);
                     for (_, k, n) in by_age {
-                        if total <= BYTES_BUDGET * 3 / 4 {
+                        if total <= budget * 3 / 4 {
                             break;
                         }
                         c.remove(&k);

@@ -6,13 +6,31 @@
 use crate::app::RustCord;
 use crate::backend::Command;
 use eframe::egui::{self, vec2, Align2, Button, Color32, Frame, Order, RichText, Sense};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 /// The camera glyph (Segoe icons' "Video").
 pub const CAMERA: &str = "\u{E714}";
+/// Reserved device ID selecting the 2-image reactive virtual camera (PNGTuber mode).
+pub const VIRTUAL_CAMERA_ID: &str = "virtual:reactive";
 
-#[derive(Default)]
+/// What kind of camera source the backend should open.
+#[derive(Clone, Debug)]
+pub enum CameraRequest {
+    Device {
+        id: String,
+        fallback_reactive: Option<(PathBuf, PathBuf, Arc<AtomicBool>, Arc<AtomicU32>)>,
+    },
+    Reactive {
+        idle: PathBuf,
+        talking: PathBuf,
+        talking_flag: Arc<AtomicBool>,
+        interval_ms: Arc<AtomicU32>,
+    },
+}
+
 pub struct CameraState {
     /// The camera being sent to the call.
     pub on: Option<Arc<voice::Camera>>,
@@ -31,10 +49,83 @@ pub struct CameraState {
     pub test_error: Option<String>,
     /// The "turn on your camera?" preview dialog is open.
     pub confirm: bool,
+    /// Live trigger state shared with the reactive virtual camera worker thread.
+    pub reactive_talking: Arc<AtomicBool>,
+    pub reactive_interval_ms: Arc<AtomicU32>,
+    /// Manual test toggle in Settings → Camera so you can preview mouth motion anytime.
+    pub reactive_test_talk: bool,
     /// Other people's cameras in the running call, and their pictures as textures
     /// (with the number of the frame each one shows).
     feeds: Option<Arc<voice::CameraFeeds>>,
     remote: std::collections::HashMap<u64, (Option<egui::TextureHandle>, u64)>,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            on: None,
+            pending: false,
+            texture: None,
+            seq: 0,
+            devices: None,
+            devices_rx: None,
+            test: None,
+            test_rx: None,
+            test_texture: None,
+            test_seq: 0,
+            test_error: None,
+            confirm: false,
+            reactive_talking: Arc::new(AtomicBool::new(false)),
+            reactive_interval_ms: Arc::new(AtomicU32::new(150)),
+            reactive_test_talk: false,
+            feeds: None,
+            remote: Default::default(),
+        }
+    }
+}
+
+/// Decode both custom images and prepare even-dimension BGRA buffers up to 1280x720.
+pub fn build_reactive_config(
+    idle_path: &Path,
+    talking_path: &Path,
+    talking_flag: Arc<AtomicBool>,
+    interval_ms: Arc<AtomicU32>,
+) -> Result<voice::ReactiveCameraConfig, String> {
+    let idle_img = image::open(idle_path).map_err(|e| format!("Couldn't open idle image: {e}"))?;
+    let talking_img = image::open(talking_path).map_err(|e| format!("Couldn't open talking image: {e}"))?;
+
+    let (sw, sh) = (idle_img.width().max(2), idle_img.height().max(2));
+    let scale = (1280.0 / sw as f32).min(720.0 / sh as f32).min(1.0);
+    let align16 = |v: f32, max: u32| -> u32 { (((v / 16.0).round() as u32) * 16).clamp(16, max) };
+    let w = align16(sw as f32 * scale, 1280);
+    let h = align16(sh as f32 * scale, 720);
+
+    let to_bgra = |img: image::DynamicImage| -> Vec<u8> {
+        let resized = if img.width() == w && img.height() == h {
+            img.to_rgba8()
+        } else {
+            img.resize_exact(w, h, image::imageops::FilterType::Triangle).to_rgba8()
+        };
+        let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+        for (src, dst) in resized.as_raw().chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            // Blend against black for opaque virtual camera output, stored as BGRA.
+            let a = src[3] as u32;
+            dst[0] = ((src[2] as u32 * a + 127) / 255) as u8;
+            dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
+            dst[2] = ((src[0] as u32 * a + 127) / 255) as u8;
+            dst[3] = 255;
+        }
+        out
+    };
+
+    Ok(voice::ReactiveCameraConfig {
+        width: w,
+        height: h,
+        idle_bgra: to_bgra(idle_img),
+        talking_bgra: to_bgra(talking_img),
+        talking: talking_flag,
+        interval_ms,
+    })
 }
 
 impl CameraState {
@@ -77,14 +168,139 @@ impl RustCord {
         }
     }
 
+    /// Resolve the active idle + talking image paths (explicit prefs, else seeded `virtual-cam/{idle,talking}.*`).
+    pub fn resolved_virtual_cam_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let find_default = |stem: &str| -> Option<PathBuf> {
+            let dir = self.config_dir.as_ref()?.join("virtual-cam");
+            for ext in ["jpg", "jpeg", "png", "webp", "gif"] {
+                let p = dir.join(format!("{stem}.{ext}"));
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        };
+        let idle = self
+            .voice_ui
+            .prefs
+            .virtual_cam_idle
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| find_default("idle"));
+        let talking = self
+            .voice_ui
+            .prefs
+            .virtual_cam_talking
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| find_default("talking"));
+        (idle, talking)
+    }
+
+    /// Update the atomic talking flag and flip speed read by the reactive camera worker.
+    pub fn sync_reactive_camera_speaking(&self) {
+        let custom_uid = self
+            .voice_ui
+            .prefs
+            .virtual_cam_user_id
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id != 0);
+        let target_uid = custom_uid.or_else(|| self.store.me_id().map(|id| id.0));
+        let speaking = self.camera.reactive_test_talk
+            || target_uid.is_some_and(|uid| self.is_speaking(discord::model::Id(uid)));
+        self.camera.reactive_talking.store(speaking, Ordering::Release);
+        self.camera
+            .reactive_interval_ms
+            .store(self.voice_ui.prefs.virtual_cam_interval_ms.clamp(60, 1000), Ordering::Release);
+    }
+
+    /// Pick a custom PNG/JPG/WebP/GIF file for the reactive virtual camera's idle or talking frame.
+    pub fn import_virtual_cam_image(&mut self, is_talking: bool) -> bool {
+        let title = if is_talking { "Pick Talking Image" } else { "Pick Idle Image" };
+        let Some(src) = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+            .pick_file()
+        else {
+            return false;
+        };
+        let ext = src
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let saved = if let Some(dir) = self.config_dir.as_ref().map(|d| d.join("virtual-cam")) {
+            let _ = std::fs::create_dir_all(&dir);
+            let dst = dir.join(format!("{}.{ext}", if is_talking { "talking" } else { "idle" }));
+            if std::fs::copy(&src, &dst).is_ok() { dst } else { src }
+        } else {
+            src
+        };
+        let saved_str = saved.to_string_lossy().to_string();
+        if is_talking {
+            self.voice_ui.prefs.virtual_cam_talking = Some(saved_str);
+        } else {
+            self.voice_ui.prefs.virtual_cam_idle = Some(saved_str);
+        }
+        if self.voice_ui.prefs.camera_device.is_none() {
+            self.voice_ui.prefs.camera_device = Some(VIRTUAL_CAMERA_ID.to_string());
+            self.voice_ui.prefs.camera_device_name = Some("Reactive Image Camera (2-Image PNGTuber)".to_string());
+        }
+        self.voice_ui.changed();
+        if self.camera.testing() {
+            self.stop_camera_test();
+            self.start_camera_test();
+        }
+        if self.camera.on.is_some() && self.voice_ui.prefs.camera_device.as_deref() == Some(VIRTUAL_CAMERA_ID) {
+            self.stop_camera();
+            self.start_camera();
+        }
+        true
+    }
+
     pub fn start_camera(&mut self) {
         if !self.voice.as_ref().is_some_and(|v| v.connected) {
             return;
         }
         // One program reads a camera at a time: the test lets go first.
         self.stop_camera_test();
+        self.sync_reactive_camera_speaking();
+        if self.voice_ui.prefs.camera_device.as_deref() == Some(VIRTUAL_CAMERA_ID) {
+            let (Some(idle), Some(talking)) = self.resolved_virtual_cam_paths() else {
+                self.toast("Pick both an Idle image and a Talking image in Settings → Voice & Video.", true);
+                return;
+            };
+            self.camera.pending = true;
+            self.backend.send(Command::Camera(Some(CameraRequest::Reactive {
+                idle,
+                talking,
+                talking_flag: self.camera.reactive_talking.clone(),
+                interval_ms: self.camera.reactive_interval_ms.clone(),
+            })));
+            return;
+        }
+        let id = self.voice_ui.prefs.camera_device.clone().unwrap_or_default();
+        let fallback_reactive = if id.is_empty() {
+            let (idle, talking) = self.resolved_virtual_cam_paths();
+            idle.zip(talking).map(|(i, t)| {
+                (
+                    i,
+                    t,
+                    self.camera.reactive_talking.clone(),
+                    self.camera.reactive_interval_ms.clone(),
+                )
+            })
+        } else {
+            None
+        };
         self.camera.pending = true;
-        self.backend.send(Command::Camera(Some(self.voice_ui.prefs.camera_device.clone().unwrap_or_default())));
+        self.backend.send(Command::Camera(Some(CameraRequest::Device { id, fallback_reactive })));
     }
 
     pub fn stop_camera(&mut self) {
@@ -162,15 +378,47 @@ impl RustCord {
             return;
         }
         self.camera.test_error = None;
+        self.sync_reactive_camera_speaking();
         let device = self.voice_ui.prefs.camera_device.clone();
+        if device.as_deref() == Some(VIRTUAL_CAMERA_ID) {
+            let (Some(idle), Some(talking)) = self.resolved_virtual_cam_paths() else {
+                self.camera.test_error = Some("Pick both an Idle image and a Talking image below.".into());
+                return;
+            };
+            let talking_flag = self.camera.reactive_talking.clone();
+            let interval_ms = self.camera.reactive_interval_ms.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let wake = ctx.clone();
+                let opened = build_reactive_config(&idle, &talking, talking_flag, interval_ms)
+                    .and_then(|cfg| voice::Camera::open_reactive(cfg, move || wake.request_repaint()));
+                let _ = tx.send(opened);
+                ctx.request_repaint();
+            });
+            self.camera.test_rx = Some(rx);
+            return;
+        }
+        let fallback = if device.is_none() {
+            let (idle, talking) = self.resolved_virtual_cam_paths();
+            idle.zip(talking)
+        } else {
+            None
+        };
+        let talking_flag = self.camera.reactive_talking.clone();
+        let interval_ms = self.camera.reactive_interval_ms.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let wake = ctx.clone();
-            let opened = device
-                .or_else(|| voice::cameras().into_iter().next().map(|c| c.id))
-                .ok_or_else(|| "No camera is connected".to_string())
-                .and_then(|id| voice::Camera::open(&id, move || wake.request_repaint()));
+            let opened = match device.or_else(|| voice::cameras().into_iter().next().map(|c| c.id)) {
+                Some(id) => voice::Camera::open(&id, move || wake.request_repaint()),
+                None => match fallback {
+                    Some((idle, talking)) => build_reactive_config(&idle, &talking, talking_flag, interval_ms)
+                        .and_then(|cfg| voice::Camera::open_reactive(cfg, move || wake.request_repaint())),
+                    None => Err("No camera is connected".to_string()),
+                },
+            };
             let _ = tx.send(opened);
             ctx.request_repaint();
         });
@@ -182,6 +430,7 @@ impl RustCord {
         self.camera.test_rx = None;
         self.camera.test_texture = None;
         self.camera.test_seq = 0;
+        self.camera.reactive_test_talk = false;
     }
 
     /// The test camera's picture (None while it opens or when it isn't running).
@@ -201,8 +450,9 @@ impl RustCord {
         self.camera.test_texture.clone()
     }
 
-    /// Each frame: a test nobody is looking at lets go of the camera.
+    /// Each frame: sync speaking state for reactive camera, and close unused test previews.
     pub fn camera_tick(&mut self) {
+        self.sync_reactive_camera_speaking();
         let looking = self.camera.confirm || (self.settings_open && self.settings_tab == crate::app::SettingsTab::VoiceVideo);
         if self.camera.testing() && !looking {
             self.stop_camera_test();

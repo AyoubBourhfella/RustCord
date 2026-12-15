@@ -14,8 +14,9 @@
 //! lock-free rings; the gate, processing, codecs and channels stay on the worker thread.
 use crate::Frame;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::collections::VecDeque;
 use std::sync::{
-    Arc,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc,
 };
@@ -44,6 +45,146 @@ static CALL_INPUT_LEVEL: AtomicU32 = AtomicU32::new(0xC2C8_0000); // -100.0f32
 /// The running call's microphone level after processing, in dBFS (-100 when silent).
 pub fn call_input_level_db() -> f32 {
     f32::from_bits(CALL_INPUT_LEVEL.load(Ordering::Relaxed))
+}
+
+/// Active personal soundboard clips injected into the outgoing voice stream (48 kHz mono PCM).
+const MAX_SOUNDBOARD_CLIPS: usize = 8;
+const MAX_SOUNDBOARD_SAMPLES: usize = 48_000 * 30;
+
+struct SoundClip {
+    samples: Vec<f32>,
+    cursor: usize,
+    gain: f32,
+}
+
+fn soundboard_queue() -> &'static Mutex<Vec<SoundClip>> {
+    static QUEUE: OnceLock<Mutex<Vec<SoundClip>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Queue a 48 kHz mono PCM clip to be mixed into the active voice call's outgoing audio.
+pub fn inject_soundboard_pcm(mut samples_48k_mono: Vec<f32>, volume: f32) {
+    if samples_48k_mono.is_empty() || !volume.is_finite() {
+        return;
+    }
+    samples_48k_mono.truncate(MAX_SOUNDBOARD_SAMPLES);
+    let gain = volume.clamp(0.0, 2.0);
+    if let Ok(mut q) = soundboard_queue().lock() {
+        if q.len() >= MAX_SOUNDBOARD_CLIPS {
+            q.remove(0);
+        }
+        q.push(SoundClip { samples: samples_48k_mono, cursor: 0, gain });
+    }
+}
+
+/// Immediately stop all personal soundboard clips currently transmitting to the voice call.
+pub fn stop_soundboard_pcm() {
+    if let Ok(mut q) = soundboard_queue().lock() {
+        q.clear();
+    }
+}
+
+/// True while at least one personal soundboard clip is still playing into the voice call.
+pub fn soundboard_pcm_active() -> bool {
+    soundboard_queue().lock().map(|q| !q.is_empty()).unwrap_or(false)
+}
+
+/// Pop and mix one 20 ms (960-sample) frame from all queued personal soundboard clips.
+fn next_soundboard_frame() -> Option<Frame> {
+    let mut q = soundboard_queue().lock().ok()?;
+    if q.is_empty() {
+        return None;
+    }
+    let mut frame = [0.0f32; 960];
+    for clip in q.iter_mut() {
+        let rem = clip.samples.len().saturating_sub(clip.cursor);
+        let take = rem.min(960);
+        for i in 0..take {
+            frame[i] += clip.samples[clip.cursor + i] * clip.gain;
+        }
+        clip.cursor += take;
+    }
+    q.retain(|c| c.cursor < c.samples.len());
+    for s in &mut frame {
+        *s = s.clamp(-1.0, 1.0);
+    }
+    Some(frame)
+}
+
+/// Music player PCM queue injected into the outgoing voice stream (48 kHz mono PCM, ~0.5 s cap).
+const MAX_MUSIC_SAMPLES: usize = 24_000;
+static MUSIC_CALL_GAIN: AtomicU32 = AtomicU32::new(0x3E99_999A); // 0.30f32
+
+fn music_queue() -> &'static Mutex<VecDeque<f32>> {
+    static QUEUE: OnceLock<Mutex<VecDeque<f32>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_MUSIC_SAMPLES)))
+}
+
+/// Push 48 kHz mono PCM samples from the built-in music player into the active voice call.
+pub fn push_music_pcm(samples_48k_mono: &[f32]) {
+    if samples_48k_mono.is_empty() {
+        return;
+    }
+    let slice = if samples_48k_mono.len() > MAX_MUSIC_SAMPLES {
+        &samples_48k_mono[samples_48k_mono.len() - MAX_MUSIC_SAMPLES..]
+    } else {
+        samples_48k_mono
+    };
+    if let Ok(mut q) = music_queue().lock() {
+        let excess = (q.len() + slice.len()).saturating_sub(MAX_MUSIC_SAMPLES);
+        if excess > 0 {
+            let drop_n = excess.min(q.len());
+            q.drain(..drop_n);
+        }
+        q.extend(slice.iter().copied());
+    }
+}
+
+/// Adjust the outgoing volume multiplier (0.0..=1.5) for music mixed into the voice call.
+pub fn set_music_call_volume(volume: f32) {
+    if volume.is_finite() {
+        MUSIC_CALL_GAIN.store(volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Clear any queued call-music PCM immediately (when paused, stopped, or streaming disabled).
+pub fn clear_music_pcm() {
+    if let Ok(mut q) = music_queue().lock() {
+        q.clear();
+    }
+}
+
+/// True when buffered music samples remain to transmit into the voice call.
+pub fn music_pcm_active() -> bool {
+    music_queue().lock().map(|q| !q.is_empty()).unwrap_or(false)
+}
+
+/// Pop one 20 ms (960-sample) frame from the music queue, scaled by `MUSIC_CALL_GAIN`.
+fn next_music_frame() -> Option<Frame> {
+    let mut q = music_queue().lock().ok()?;
+    if q.is_empty() {
+        return None;
+    }
+    let gain = f32::from_bits(MUSIC_CALL_GAIN.load(Ordering::Relaxed));
+    let mut frame = [0.0f32; 960];
+    let take = q.len().min(960);
+    for (dst, s) in frame[..take].iter_mut().zip(q.drain(..take)) {
+        *dst = (s * gain).clamp(-1.0, 1.0);
+    }
+    Some(frame)
+}
+
+fn merge_aux_frames(a: Option<Frame>, b: Option<Frame>) -> Option<Frame> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(f), None) | (None, Some(f)) => Some(f),
+        (Some(mut fa), Some(fb)) => {
+            for (dst, s) in fa.iter_mut().zip(fb.iter()) {
+                *dst = (*dst + *s).clamp(-1.0, 1.0);
+            }
+            Some(fa)
+        }
+    }
 }
 
 /// Six seconds of reopen attempts before an initial device failure fails the call.
@@ -439,6 +580,11 @@ fn worker(
             };
             if !gate.capture() {
                 active.send_gate.forget();
+                if !loopback && gate.is_ready() && !gate.muted.load(Ordering::Acquire) && !gate.deafened.load(Ordering::Acquire) {
+                    if let Some(aux) = merge_aux_frames(next_soundboard_frame(), next_music_frame()) {
+                        let _ = capture.try_send(aux);
+                    }
+                }
                 continue;
             }
             // The sensitivity and meters judge the microphone's own level, not the gain
@@ -459,9 +605,19 @@ fn worker(
             // (The mic test ignores Push to Talk: it shows what your microphone picks up.)
             let threshold = if loopback { crate::settings::send_threshold_db() } else { crate::settings::call_threshold_db() };
             let threshold = threshold.saturating_add(raised.round() as i16);
+            let aux_frame = if !loopback { merge_aux_frames(next_soundboard_frame(), next_music_frame()) } else { None };
             if active.send_gate.apply(&mut frame, Some(threshold)) {
                 let lead = active.send_gate.take_lead();
+                let mut mixed_aux = false;
                 for mut frame in lead.into_iter().chain([frame]) {
+                    if !mixed_aux {
+                        if let Some(aux) = aux_frame {
+                            for (dst, s) in frame.iter_mut().zip(aux.iter()) {
+                                *dst = (*dst + *s).clamp(-1.0, 1.0);
+                            }
+                            mixed_aux = true;
+                        }
+                    }
                     if loopback {
                         crate::settings::scale(&mut frame, speaker);
                         let _ = active.output.push(frame);
@@ -470,6 +626,18 @@ fn worker(
                         crate::health::count(&crate::health::CAPTURE_DROPPED);
                     }
                 }
+            } else if let Some(aux) = aux_frame {
+                if capture.try_send(aux).is_err() {
+                    crate::health::count(&crate::health::CAPTURE_DROPPED);
+                }
+            }
+        }
+        // If there's no active mic stream, still transmit queued soundboard/music frames
+        // paced at ~20 ms per frame while connected and unmuted.
+        if !loopback && active.input_stream.is_none() && gate.is_ready() && !gate.muted.load(Ordering::Acquire) && !gate.deafened.load(Ordering::Acquire) {
+            if let Some(aux) = merge_aux_frames(next_soundboard_frame(), next_music_frame()) {
+                let _ = capture.try_send(aux);
+                std::thread::sleep(Duration::from_millis(18));
             }
         }
         for _ in 0..QUEUE {

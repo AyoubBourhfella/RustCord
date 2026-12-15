@@ -16,8 +16,10 @@ use sonora::config::{EchoCanceller, MaxProcessingRate, Pipeline};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 /// 10 ms at 48 kHz: the canceller's frame.
+#[cfg_attr(not(test), allow(dead_code))]
 const HOP: usize = 480;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Canceller {
     apm: AudioProcessing,
     /// The 10 ms being processed: sonora reads and writes separate buffers.
@@ -48,6 +50,7 @@ impl Default for Canceller {
         }
     }
 }
+#[cfg_attr(not(test), allow(dead_code))]
 impl Canceller {
     /// 20 ms the speakers played.
     pub fn played(&mut self, frame: &Frame) {

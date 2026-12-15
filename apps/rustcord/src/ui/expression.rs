@@ -15,7 +15,7 @@ use crate::app::RustCord;
 use crate::backend::Command;
 use crate::emoji::twemoji_url;
 use crate::emoji_data::CATEGORIES;
-use crate::features::{EmojiAccess, EmojiPicker, EmojiRules, ExpressionPicker, ExpressionTab, GifPage, PickedEmoji, PickerTarget};
+use crate::features::{EmojiPicker, EmojiRules, ExpressionPicker, ExpressionTab, GifPage, PickedEmoji, PickerTarget};
 use crate::style::{icon, icon_font, overlay, rgba, Theme, BOLD};
 use discord::model::{emoji_url, Gif, Guild, Id, Sticker};
 use discord::settings_proto::{decode_frecency, encode_favorite_gif_patch, FavoriteGif, Frecency};
@@ -690,11 +690,36 @@ impl ImageLoader for Posters {
 // ---- items ------------------------------------------------------------------
 
 #[derive(Clone)]
+enum StickerKind {
+    Discord {
+        id: Id,
+        format: u8,
+        /// `Some(gid)` for server stickers, `None` for official Discord sticker packs or saved chat stickers.
+        guild: Option<Id>,
+        source: String,
+    },
+    Local {
+        key: String,
+        file: String,
+        ext: String,
+    },
+}
+
+#[derive(Clone)]
 struct StickerItem {
-    id: Id,
+    key: String,
     name: String,
-    format: u8,
-    guild: Id,
+    tags: String,
+    kind: StickerKind,
+}
+
+impl StickerItem {
+    fn discord_id(&self) -> Option<Id> {
+        match &self.kind {
+            StickerKind::Discord { id, .. } => Some(*id),
+            StickerKind::Local { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1039,6 +1064,9 @@ impl RustCord {
                 if self.compose.recent_stickers.is_none() {
                     self.compose.recent_stickers = Some(crate::features::load_recent_stickers(self.config_dir.as_deref()));
                 }
+                if !self.demo {
+                    self.api_get_once("expr:sticker-packs", "/sticker-packs");
+                }
                 self.want_frecency();
             }
             ExpressionTab::Emoji => {}
@@ -1341,16 +1369,17 @@ impl RustCord {
 
     // ---- stickers ---------------------------------------------------------
 
-    /// Every server's stickers you can see (this server first, then in your
-    /// server list's order), with Frequently Used on top: Discord's ranking
-    /// plus stickers sent from RustCord.
+    /// Personal stickers, Frequently Used, every server's stickers (this server first,
+    /// then in server-list order), and all official Discord standard sticker packs.
     fn sticker_sections(&self, channel: Id, query: &str) -> Sections<StickerItem> {
         let q = query.trim().to_lowercase();
         let here = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let total: usize = self.store.guilds.values().map(|g| g.guild.stickers.len()).sum();
         let frecency = self.compose.frecency.as_ref().map(|f| (f.version, f.stickers.len()));
         let recent: &[Id] = self.compose.recent_stickers.as_deref().unwrap_or(&[]);
-        let sig = signature((&q, here, self.store.guilds.len(), self.store.guild_order.len(), total, frecency, recent));
+        let packs_ready = self.api_result("expr:sticker-packs").is_some();
+        let personal_rev = self.personal_stickers.revision;
+        let sig = signature((&q, here, self.store.guilds.len(), self.store.guild_order.len(), total, frecency, recent, packs_ready, personal_rev));
         cached(&self.ctx, "stickers", sig, || {
             let mut order: Vec<Id> = Vec::with_capacity(self.store.guilds.len());
             order.extend(here);
@@ -1362,11 +1391,60 @@ impl RustCord {
             }
             let mut by_id: HashMap<Id, StickerItem> = HashMap::new();
             let mut sections = Vec::new();
+
+            // 1. Personal Stickers (saved Discord/server stickers + custom imported local stickers).
+            let mut personal_items = Vec::new();
+            for ps in &self.personal_stickers.stickers {
+                let item = match &ps.kind {
+                    crate::personal_stickers::SavedStickerKind::Discord { id, format_type, source } => {
+                        let guild = self.store.guilds.iter().find_map(|(gid, g)| g.guild.stickers.iter().any(|s| s.id == *id).then_some(*gid));
+                        let it = StickerItem {
+                            key: ps.key.clone(),
+                            name: ps.name.clone(),
+                            tags: ps.tags.clone(),
+                            kind: StickerKind::Discord {
+                                id: *id,
+                                format: *format_type,
+                                guild,
+                                source: if source.is_empty() { "Personal Stickers".into() } else { source.clone() },
+                            },
+                        };
+                        by_id.entry(*id).or_insert_with(|| it.clone());
+                        it
+                    }
+                    crate::personal_stickers::SavedStickerKind::Local { file, ext } => StickerItem {
+                        key: ps.key.clone(),
+                        name: ps.name.clone(),
+                        tags: ps.tags.clone(),
+                        kind: StickerKind::Local { key: ps.key.clone(), file: file.clone(), ext: ext.clone() },
+                    },
+                };
+                if q.is_empty() || item.name.to_lowercase().contains(&q) || item.tags.to_lowercase().contains(&q) {
+                    personal_items.push(item);
+                }
+            }
+            if !personal_items.is_empty() {
+                sections.push(Section {
+                    key: (1 << 62) + 10,
+                    title: "Personal Stickers".into(),
+                    badge: Badge::Favourite,
+                    guild: None,
+                    locked: false,
+                    items: personal_items,
+                });
+            }
+
+            // 2. Every server's stickers (this server first, all unlocked).
             for gid in order {
                 let Some(g) = self.store.guilds.get(&gid) else { continue };
                 let mut items = Vec::new();
                 for s in g.guild.stickers.iter().filter(|s| s.available != Some(false)) {
-                    let item = StickerItem { id: s.id, name: s.name.clone(), format: s.format_type, guild: gid };
+                    let item = StickerItem {
+                        key: crate::personal_stickers::PersonalStickers::discord_key(s.id),
+                        name: s.name.clone(),
+                        tags: s.tags.clone(),
+                        kind: StickerKind::Discord { id: s.id, format: s.format_type, guild: Some(gid), source: g.guild.name.clone() },
+                    };
                     if q.is_empty() || s.name.to_lowercase().contains(&q) || s.tags.to_lowercase().contains(&q) {
                         items.push(item.clone());
                     }
@@ -1376,18 +1454,69 @@ impl RustCord {
                     sections.push(Section { key: gid.0, title: g.guild.name.clone(), badge: guild_badge(&g.guild), guild: Some(gid), locked: false, items });
                 }
             }
+
+            // 3. Official Discord Standard Sticker Packs (GET /sticker-packs).
+            if let Some(Ok(v)) = self.api_result("expr:sticker-packs") {
+                if let Some(packs) = v["sticker_packs"].as_array() {
+                    for pack in packs {
+                        let Some(pack_id) = Id::from_value(&pack["id"]) else { continue };
+                        let pack_name = pack["name"].as_str().unwrap_or("Discord Pack").to_string();
+                        let cover = Id::from_value(&pack["cover_sticker_id"]);
+                        let mut items = Vec::new();
+                        let mut first_badge_url: Option<String> = None;
+                        for s in pack["stickers"].as_array().into_iter().flatten() {
+                            let Some(sid) = Id::from_value(&s["id"]) else { continue };
+                            let name = s["name"].as_str().unwrap_or("Sticker").to_string();
+                            let tags = s["tags"].as_str().unwrap_or("").to_string();
+                            let fmt = s["format_type"].as_u64().unwrap_or(1) as u8;
+                            if first_badge_url.is_none() || cover == Some(sid) {
+                                if let Some(u) = Sticker::image_url(sid, fmt, 64) {
+                                    first_badge_url = Some(u);
+                                }
+                            }
+                            let item = StickerItem {
+                                key: crate::personal_stickers::PersonalStickers::discord_key(sid),
+                                name: name.clone(),
+                                tags: tags.clone(),
+                                kind: StickerKind::Discord { id: sid, format: fmt, guild: None, source: format!("Discord · {pack_name}") },
+                            };
+                            if q.is_empty() || name.to_lowercase().contains(&q) || tags.to_lowercase().contains(&q) || pack_name.to_lowercase().contains(&q) {
+                                items.push(item.clone());
+                            }
+                            by_id.entry(sid).or_insert(item);
+                        }
+                        if !items.is_empty() {
+                            let badge = match first_badge_url {
+                                Some(u) => Badge::Icon(u),
+                                None => Badge::Initials(acronym(&pack_name)),
+                            };
+                            sections.push(Section {
+                                key: (1 << 61) ^ pack_id.0,
+                                title: pack_name,
+                                badge,
+                                guild: None,
+                                locked: false,
+                                items,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 4. Frequently Used right after Personal Stickers (or at top if no personal stickers).
             if q.is_empty() {
-                let mut seen = HashSet::new();
+                let mut seen_freq = HashSet::new();
                 let discord = self.compose.frecency.as_ref().map(|f| f.stickers.as_slice()).unwrap_or(&[]);
                 let items: Vec<StickerItem> = recent
                     .iter()
                     .chain(discord)
-                    .filter(|id| seen.insert(**id))
+                    .filter(|id| seen_freq.insert(**id))
                     .filter_map(|id| by_id.get(id).cloned())
                     .take(FREQUENT_STICKERS)
                     .collect();
                 if !items.is_empty() {
-                    sections.insert(0, Section { key: 0, title: "Frequently Used".into(), badge: Badge::Recent, guild: None, locked: false, items });
+                    let insert_at = if sections.first().is_some_and(|s| s.key == (1 << 62) + 10) { 1 } else { 0 };
+                    sections.insert(insert_at, Section { key: 0, title: "Frequently Used".into(), badge: Badge::Recent, guild: None, locked: false, items });
                 }
             }
             sections
@@ -1399,19 +1528,44 @@ impl RustCord {
         let channel = p.channel;
         let mut search = std::mem::take(&mut p.sticker_search);
         let mut shown = p.sticker_hovered;
-        let mut sui = ui.new_child(UiBuilder::new().max_rect(r.search));
-        let (resp, _) = search_field(&mut sui, t, &mut search, "Find the perfect sticker", "stickers", focus);
+        // Search box + "+ Add" button to import custom local stickers into Personal Stickers.
+        let add_btn = Rect::from_min_size(pos2(r.search.right() - 78.0, r.search.top() + 4.0), vec2(78.0, r.search.height() - 8.0));
+        let mut sui = ui.new_child(UiBuilder::new().max_rect(r.search.with_max_x(add_btn.left() - 8.0)));
+        let (resp, _) = search_field(&mut sui, t, &mut search, "Find any sticker (servers, Discord, personal)", "stickers", focus);
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+        let add_resp = ui.interact(add_btn, egui::Id::new("sticker_import_local"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        ui.painter().rect_filled(add_btn, 8.0, if add_resp.hovered() { t.accent } else { t.accent.gamma_multiply(0.85) });
+        ui.painter().text(add_btn.center(), Align2::CENTER_CENTER, "+ Add", strong(13.0), Color32::WHITE);
+        let import_local = add_resp.on_hover_text("Import a local PNG, WebP, GIF, or JPG into Personal Stickers").clicked();
 
         let sections = self.sticker_sections(channel, &search);
         let here = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let nitro = self.store.me.as_ref().and_then(|m| m.premium_type).unwrap_or(0) > 0;
-        let locked = |s: &StickerItem| !nitro && Some(s.guild) != here;
+        let native_allowed = |s: &StickerItem| match &s.kind {
+            StickerKind::Discord { guild, .. } => nitro || (*guild == here && here.is_some()),
+            StickerKind::Local { .. } => false,
+        };
         // Discord's "Sticker animation" setting: 2 = never.
         let animate = super::sticker_animation() != 2;
-        let (mut send, mut hovered) = (None, None);
+        let mut send_item: Option<StickerItem> = None;
+        let mut toggle_save: Option<StickerItem> = None;
+        let mut remove_local: Option<String> = None;
+        let mut hovered_id: Option<Id> = None;
+        let mut hovered_key: Option<String> = None;
+
+        // Pre-fetch local textures for any visible local personal stickers.
+        let mut local_tex: HashMap<String, egui::TextureHandle> = HashMap::new();
+        for s in sections.iter().flat_map(|sec| sec.items.iter()) {
+            if let StickerKind::Local { key, file, .. } = &s.kind {
+                if let Some(tex) = self.personal_stickers.local_texture(ui.ctx(), key, file) {
+                    local_tex.insert(key.clone(), tex);
+                }
+            }
+        }
+
         if sections.is_empty() {
-            let msg = if search.trim().is_empty() { "No stickers here yet" } else { "No stickers match that search" };
+            let msg = if search.trim().is_empty() { "No stickers here yet — click + Add to import one" } else { "No stickers match that search" };
             centred_note(ui, t, r.body, msg);
         } else {
             let (rail_r, grid_r) = split_body(r.body);
@@ -1425,21 +1579,55 @@ impl RustCord {
             let mut gui = ui.new_child(UiBuilder::new().max_rect(grid_r));
             let (active, toggled) = section_grid(&mut gui, t, mem.with("grid"), &sections, &layout, &collapsed, jump, |ui, cell, si, i| {
                 let s = &sections[si].items[i];
-                let lock = locked(s);
-                let resp = ui.interact(cell, mem.with(("cell", si, i)), if lock { Sense::hover() } else { Sense::click() });
-                let hot = resp.hovered();
+                let resp = ui.interact(cell, mem.with(("cell", si, i)), Sense::click());
+                let hot = ui.rect_contains_pointer(cell);
                 if hot {
-                    hovered = Some(s.id);
-                    if !lock {
-                        ui.painter().rect_filled(cell.shrink(2.0), 8.0, overlay(0.1));
-                    }
+                    hovered_id = s.discord_id();
+                    hovered_key = Some(s.key.clone());
+                    ui.painter().rect_filled(cell.shrink(2.0), 8.0, overlay(0.12));
                 }
                 let inner = cell.shrink(8.0);
-                // Discord's picker plays a sticker while it's hovered (unless
-                // sticker animation is off).
-                paint_sticker(ui, inner, s.id, s.format, hot && animate, lock.then(|| crate::style::rgba(255, 255, 255, 90)));
-                if resp.on_hover_cursor(if lock { CursorIcon::NotAllowed } else { CursorIcon::PointingHand }).clicked() {
-                    send = Some(s.id);
+                match &s.kind {
+                    StickerKind::Discord { id, format, .. } => {
+                        paint_sticker(ui, inner, *id, *format, hot && animate, None);
+                    }
+                    StickerKind::Local { key, .. } => {
+                        if let Some(tex) = local_tex.get(key) {
+                            let sz = tex.size_vec2();
+                            let scale = (inner.width() / sz.x.max(1.0)).min(inner.height() / sz.y.max(1.0));
+                            let fit = Rect::from_center_size(inner.center(), sz * scale);
+                            egui::Image::new((tex.id(), fit.size())).rounding(6.0).paint_at(ui, fit);
+                        } else {
+                            ui.painter().rect_filled(inner, 8.0, overlay(0.08));
+                        }
+                    }
+                }
+                let mut on_action = false;
+                if hot {
+                    let sr = Rect::from_min_size(pos2(cell.right() - 26.0, cell.top() + 4.0), vec2(22.0, 22.0));
+                    on_action = ui.rect_contains_pointer(sr);
+                    ui.painter().rect_filled(sr, 5.0, Color32::from_black_alpha(if on_action { 220 } else { 155 }));
+                    match &s.kind {
+                        StickerKind::Discord { id, .. } => {
+                            let saved = self.personal_stickers.contains_discord(*id);
+                            let (glyph, c) = if saved { (GLYPH_STAR_FILLED, GOLD) } else { (GLYPH_STAR, if on_action { GOLD } else { Color32::WHITE }) };
+                            ui.painter().text(sr.center(), Align2::CENTER_CENTER, glyph, icon_font(12.0), c);
+                        }
+                        StickerKind::Local { .. } => {
+                            let c = if on_action { crate::golive::LIVE_RED } else { Color32::WHITE };
+                            ui.painter().text(sr.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(10.0), c);
+                        }
+                    }
+                }
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    if on_action {
+                        match &s.kind {
+                            StickerKind::Discord { .. } => toggle_save = Some(s.clone()),
+                            StickerKind::Local { key, .. } => remove_local = Some(key.clone()),
+                        }
+                    } else {
+                        send_item = Some(s.clone());
+                    }
                 }
             });
             ui.ctx().data_mut(|d| d.insert_temp(mem.with("active"), active));
@@ -1450,27 +1638,33 @@ impl RustCord {
                 ui.ctx().data_mut(|d| d.insert_temp(mem.with("collapsed"), collapsed));
             }
             if enter && !search.trim().is_empty() {
-                send = sections.iter().flat_map(|s| s.items.iter()).find(|s| !locked(s)).map(|s| s.id);
+                send_item = sections.iter().flat_map(|s| s.items.iter()).next().cloned();
             }
         }
         // Footer: the hovered sticker (else the last one, else the first).
-        if hovered.is_some() {
-            shown = hovered;
+        if hovered_id.is_some() {
+            shown = hovered_id;
         }
         let all = || sections.iter().flat_map(|s| s.items.iter());
-        let item = shown.and_then(|id| all().find(|s| s.id == id)).or_else(|| all().next());
+        let item = hovered_key
+            .as_deref()
+            .and_then(|k| all().find(|s| s.key == k))
+            .or_else(|| shown.and_then(|id| all().find(|s| s.discord_id() == Some(id))))
+            .or_else(|| all().next());
         match item {
-            Some(s) => {
-                let g = self.store.guilds.get(&s.guild);
-                let sub = if locked(s) {
-                    "Get Nitro to use stickers from other servers".to_string()
-                } else {
-                    format!("from {}", g.map(|g| g.guild.name.as_str()).unwrap_or("a server"))
-                };
-                let picture = sticker_uri(ui.ctx(), s.id, s.format, 28.0, false);
-                let badge = g.map(|g| guild_badge(&g.guild));
-                footer(ui, t, r.footer, picture.as_deref(), &s.name, &sub, badge.as_ref());
-            }
+            Some(s) => match &s.kind {
+                StickerKind::Discord { id, format, guild, source } => {
+                    let g = guild.and_then(|gid| self.store.guilds.get(&gid));
+                    let mode_note = if native_allowed(s) { "" } else { " · sends as media" };
+                    let sub = format!("from {source}{mode_note}");
+                    let picture = sticker_uri(ui.ctx(), *id, *format, 28.0, false);
+                    let badge = g.map(|g| guild_badge(&g.guild));
+                    footer(ui, t, r.footer, picture.as_deref(), &s.name, &sub, badge.as_ref());
+                }
+                StickerKind::Local { .. } => {
+                    footer(ui, t, r.footer, None, &s.name, "Personal Sticker · uploads as image", Some(&Badge::Favourite));
+                }
+            },
             None => footer(ui, t, r.footer, None, "", "", None),
         }
 
@@ -1478,9 +1672,146 @@ impl RustCord {
             p.sticker_search = search;
             p.sticker_hovered = shown;
         }
-        if let Some(id) = send {
-            self.send_sticker(channel, id);
+        if import_local {
+            self.pick_personal_stickers();
         }
+        if let Some(key) = remove_local {
+            self.personal_stickers.remove(&key);
+            self.toast("Removed from Personal Stickers.", false);
+        }
+        if let Some(s) = toggle_save {
+            if let StickerKind::Discord { id, format, source, .. } = s.kind {
+                match self.personal_stickers.toggle_discord(id, s.name.clone(), format, source, s.tags) {
+                    Ok(true) => self.toast(format!("Saved \"{}\" to Personal Stickers.", s.name), false),
+                    Ok(false) => self.toast(format!("Removed \"{}\" from Personal Stickers.", s.name), false),
+                    Err(e) => self.toast(e, true),
+                }
+            }
+        }
+        if let Some(s) = send_item {
+            let native = native_allowed(&s);
+            self.send_sticker_item(channel, s, native);
+        }
+    }
+
+    /// Import one or more local images into Personal Stickers.
+    pub fn pick_personal_stickers(&mut self) {
+        let Some(files) = rfd::FileDialog::new()
+            .set_title("Import Personal Stickers")
+            .add_filter("Images", &["png", "webp", "gif", "jpg", "jpeg"])
+            .pick_files()
+        else {
+            return;
+        };
+        let mut added = 0usize;
+        let mut last_err = None;
+        for p in files {
+            match self.personal_stickers.add_local_file(&p) {
+                Ok(_) => added += 1,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if added > 0 {
+            self.toast(format!("Imported {added} personal sticker{}.", if added == 1 { "" } else { "s" }), false);
+        } else if let Some(e) = last_err {
+            self.toast(e, true);
+        }
+    }
+
+    fn send_sticker_item(&mut self, channel: Id, item: StickerItem, native: bool) {
+        match item.kind {
+            StickerKind::Discord { id, .. } if native => {
+                self.send_sticker(channel, id);
+            }
+            StickerKind::Discord { id, format, .. } => {
+                // Record recency so cross-server & Discord pack stickers appear in Frequently Used.
+                let list = self.compose.recent_stickers.get_or_insert_with(Vec::new);
+                list.retain(|s| *s != id);
+                list.insert(0, id);
+                list.truncate(FREQUENT_STICKERS);
+                crate::features::save_recent_stickers(self.config_dir.as_deref(), list);
+
+                if format == 3 {
+                    // Lottie sticker without Nitro: download JSON, render a 160x160 PNG frame, upload.
+                    if let Some(json_url) = Sticker::animated_url(id, 3, 160) {
+                        let reply = self.reply.take_if(|r| r.channel == channel).map(|r| (r.msg, r.mention));
+                        self.personal_stickers.pending_lottie_send.insert(json_url.clone(), (channel, item.name, reply));
+                        self.backend.send(Command::FetchBytes(json_url));
+                        self.close_expression();
+                    }
+                    return;
+                }
+                // PNG, APNG, or GIF sticker: send media CDN URL so Discord embeds it inline at 160px.
+                let url = match format {
+                    4 => format!("https://media.discordapp.net/stickers/{id}.gif?size=160"),
+                    _ => format!("https://media.discordapp.net/stickers/{id}.png?size=160"),
+                };
+                self.send_media_sticker(channel, url, Vec::new());
+                self.close_expression();
+            }
+            StickerKind::Local { file, ext, .. } => {
+                let Some(path) = self.personal_stickers.local_path(&file) else {
+                    self.toast("Personal sticker file is missing.", true);
+                    return;
+                };
+                let safe_name: String = item.name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(32).collect();
+                let filename = format!("{}.{ext}", if safe_name.is_empty() { "sticker" } else { &safe_name });
+                let upload = discord::model::Upload { filename, data: discord::model::UploadData::Disk(path) };
+                self.send_media_sticker(channel, String::new(), vec![upload]);
+                self.close_expression();
+            }
+        }
+    }
+
+    /// Finish sending a cross-server Lottie sticker once its JSON bytes arrive.
+    pub fn personal_sticker_lottie_bytes(&mut self, url: &str, bytes: Option<Arc<[u8]>>) -> bool {
+        let Some((channel, name, reply)) = self.personal_stickers.pending_lottie_send.remove(url) else {
+            return false;
+        };
+        let Some(bytes) = bytes else {
+            self.toast(format!("Couldn't download sticker \"{name}\"."), true);
+            return true;
+        };
+        let png = crate::lottie::Animation::parse(&bytes)
+            .ok()
+            .and_then(|anim| anim.render(anim.ip, 160))
+            .and_then(|px| px.encode_png().ok());
+        let Some(png) = png else {
+            self.toast(format!("Couldn't render sticker \"{name}\"."), true);
+            return true;
+        };
+        let safe_name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(32).collect();
+        let filename = format!("{}.png", if safe_name.is_empty() { "sticker" } else { &safe_name });
+        let upload = discord::model::Upload { filename, data: discord::model::UploadData::Memory(Arc::from(png)) };
+        let msg = discord::model::OutgoingMessage {
+            channel_id: channel,
+            content: String::new(),
+            nonce: Id::from_timestamp_ms(crate::app::now_ms()).0.to_string(),
+            tts: false,
+            flags: 0,
+            message_reference: reply.map(|(msg, _)| discord::model::MessageReference { kind: 0, message_id: msg, channel_id: channel, guild_id: None }),
+            allowed_mentions: reply.and_then(|(_, mention)| (!mention).then(|| discord::model::AllowedMentions { parse: vec!["users".into(), "roles".into(), "everyone".into()], replied_user: false })),
+            uploads: vec![upload],
+            captcha: None,
+        };
+        self.backend.send(Command::Send(msg));
+        true
+    }
+
+    fn send_media_sticker(&mut self, channel: Id, content: String, uploads: Vec<discord::model::Upload>) {
+        let reply = self.reply.take_if(|r| r.channel == channel);
+        let msg = discord::model::OutgoingMessage {
+            channel_id: channel,
+            content,
+            nonce: Id::from_timestamp_ms(crate::app::now_ms()).0.to_string(),
+            tts: false,
+            flags: 0,
+            message_reference: reply.as_ref().map(|r| discord::model::MessageReference { kind: 0, message_id: r.msg, channel_id: channel, guild_id: None }),
+            allowed_mentions: reply.and_then(|r| (!r.mention).then(|| discord::model::AllowedMentions { parse: vec!["users".into(), "roles".into(), "everyone".into()], replied_user: false })),
+            uploads,
+            captcha: None,
+        };
+        self.backend.send(Command::Send(msg));
     }
 
     fn send_sticker(&mut self, channel: Id, id: Id) {
@@ -1526,13 +1857,9 @@ impl RustCord {
             if q.is_empty() {
                 // Server emoji by ID, wherever you share a server with them.
                 let custom = |id: Id| -> Option<EmojiItem> {
-                    self.store.guilds.iter().find_map(|(gid, g)| {
+                    self.store.guilds.iter().find_map(|(_, g)| {
                         let e = g.guild.emojis.iter().find(|e| e.id == Some(id) && e.available != Some(false))?;
-                        let locked = match rules.access(*gid, e.animated, e.managed) {
-                            EmojiAccess::Usable => false,
-                            EmojiAccess::Locked => true,
-                            EmojiAccess::Hidden => return None,
-                        };
+                        let locked = false;
                         Some(EmojiItem::Custom { id, name: e.name.clone()?, animated: e.animated, locked })
                     })
                 };
@@ -1586,11 +1913,7 @@ impl RustCord {
                     .filter(|e| e.available != Some(false))
                     .filter_map(|e| {
                         let (id, name) = (e.id?, e.name.as_ref()?);
-                        let locked = match rules.access(gid, e.animated, e.managed) {
-                            EmojiAccess::Usable => false,
-                            EmojiAccess::Locked => true,
-                            EmojiAccess::Hidden => return None,
-                        };
+                        let locked = false;
                         (q.is_empty() || name.to_lowercase().contains(&q)).then(|| EmojiItem::Custom { id, name: name.clone(), animated: e.animated, locked })
                     })
                     .collect();

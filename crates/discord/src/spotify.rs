@@ -140,8 +140,13 @@ impl Http {
             .as_array()
             .and_then(|a| a.iter().find(|c| c["type"] == "spotify"))
             .ok_or_else(|| anyhow!("Connect Spotify to your account first (Settings → Connections)."))?;
-        let id = spotify["id"].as_str().unwrap_or_default().to_string();
-        let token = match self.request(Method::GET, &format!("/users/@me/connections/spotify/{id}/access-token"), None).await {
+        let id = spotify["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Discord returned an empty Spotify connection ID."))?
+            .to_string();
+        let enc_id = crate::http::url_encode(&id);
+        let token = match self.request(Method::GET, &format!("/users/@me/connections/spotify/{enc_id}/access-token"), None).await {
             Ok(v) => v["access_token"].as_str().map(String::from),
             Err(_) => None,
         }
@@ -240,7 +245,8 @@ impl Http {
     /// shows), so nothing private gets pasted into a chat.
     pub async fn spotify_playlists(&self) -> Result<Vec<(String, String)>> {
         let (id, _) = self.spotify_token().await?;
-        let (status, v) = self.spotify_call(Method::GET, &format!("{API}/users/{id}/playlists?limit=50"), None).await?;
+        let enc_id = crate::http::url_encode(&id);
+        let (status, v) = self.spotify_call(Method::GET, &format!("{API}/users/{enc_id}/playlists?limit=50"), None).await?;
         if !(200..300).contains(&status) {
             return Err(anyhow!("Spotify returned {status}"));
         }
@@ -305,7 +311,8 @@ impl Http {
             v.unwrap_or_default()
         } else {
             let (id, _) = self.spotify_token().await?;
-            let (status, v) = self.spotify_call(Method::GET, &format!("{API}/users/{id}/playlists?limit=50"), None).await?;
+            let enc_id = crate::http::url_encode(&id);
+            let (status, v) = self.spotify_call(Method::GET, &format!("{API}/users/{enc_id}/playlists?limit=50"), None).await?;
             if !(200..300).contains(&status) {
                 return Err(anyhow!("Spotify returned {status}"));
             }

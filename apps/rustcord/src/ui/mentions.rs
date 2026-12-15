@@ -256,13 +256,14 @@ impl RustCord {
         let mut hits: Vec<((u8, u8), Entry)> = Vec::new();
         for gid in here.iter().chain(self.store.guild_order.iter().filter(|g| Some(**g) != here)) {
             let Some(g) = self.store.guilds.get(gid) else { continue };
-            let usable = |e: &&discord::model::GuildEmoji| rules.access(*gid, e.animated, e.managed) == crate::features::EmojiAccess::Usable;
-            for e in g.guild.emojis.iter().filter(|e| e.available != Some(false)).filter(usable) {
+            for e in g.guild.emojis.iter().filter(|e| e.available != Some(false)) {
                 let (Some(id), Some(name)) = (e.id, e.name.as_ref()) else { continue };
                 let Some(r) = rank(&name.to_lowercase()) else { continue };
                 let text = format!("<{}:{name}:{id}>", if e.animated { "a" } else { "" });
                 let entry = Entry::Emoji { name: name.clone(), url: discord::model::emoji_url(id, false, 48), text, unicode: false, from: Some(g.guild.name.clone()) };
-                hits.push(((r, if Some(*gid) == here { 0 } else { 2 }), entry));
+                let usable = rules.access(*gid, e.animated, e.managed) == crate::features::EmojiAccess::Usable;
+                let group = if Some(*gid) == here && usable { 0 } else { 2 };
+                hits.push(((r, group), entry));
             }
         }
         for (emoji, name) in crate::emoji_data::CATEGORIES.iter().flat_map(|(_, items)| items.iter()) {

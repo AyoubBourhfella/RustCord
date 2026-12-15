@@ -663,6 +663,9 @@ impl RustCord {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, label, crate::style::medium(14.0), Color32::WHITE);
             b.clicked()
         };
+        let saved_personal = self.personal_stickers.contains_discord(id);
+        let mut toggle_personal_save = false;
+        let mut save_extra: Option<(Id, u8, String)> = None;
         let area = egui::Area::new(egui::Id::new("sticker_popout"))
             .order(Order::Foreground)
             .pivot(Align2::LEFT_CENTER)
@@ -713,6 +716,11 @@ impl RustCord {
                                     }
                                     ui.add_space(8.0);
                                 }
+                                ui.add_space(8.0);
+                                let save_label = if saved_personal { "★ Saved in Personal Stickers" } else { "☆ Save to Personal Stickers" };
+                                if button(ui, save_label, None) {
+                                    toggle_personal_save = true;
+                                }
                                 if pack.is_some() {
                                     ui.add_space(8.0);
                                     view_pack = button(ui, "View More Stickers", None);
@@ -724,8 +732,13 @@ impl RustCord {
                             Frame::none().inner_margin(PAD).show(ui, |ui| {
                                 ui.set_width(INNER);
                                 header(ui, sticker_source_text(nitro, *joined, here, public.is_some()));
+                                ui.add_space(10.0);
+                                let save_label = if saved_personal { "★ Saved in Personal Stickers" } else { "☆ Save to Personal Stickers" };
+                                if button(ui, save_label, None) {
+                                    toggle_personal_save = true;
+                                }
                                 if !nitro && (*joined || public.is_some()) {
-                                    ui.add_space(16.0);
+                                    ui.add_space(8.0);
                                     get_nitro = button(ui, "Get Nitro", Some((Color32::from_rgb(0xa3, 0x5b, 0xdb), Color32::from_rgb(0x8f, 0x4a, 0xc9))));
                                 }
                             });
@@ -808,10 +821,12 @@ impl RustCord {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = vec2(4.0, 8.0);
                                         for (sid, fmt, name) in &more {
-                                            let (r, resp) = ui.allocate_exact_size(vec2(36.0, 32.0), Sense::hover());
+                                            let (r, resp) = ui.allocate_exact_size(vec2(36.0, 32.0), Sense::click());
                                             let r = Rect::from_center_size(r.center(), vec2(32.0, 32.0));
                                             expression::paint_sticker(ui, r, *sid, *fmt, play && resp.hovered(), None);
-                                            resp.on_hover_text(name);
+                                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{name} (click to save)")).clicked() {
+                                                save_extra = Some((*sid, *fmt, name.clone()));
+                                            }
                                         }
                                     });
                                 }
@@ -821,6 +836,20 @@ impl RustCord {
                 });
             });
         let mut close = false;
+        if toggle_personal_save {
+            match self.personal_stickers.toggle_discord(id, item.name.clone(), item.format_type, "Saved from Chat".into(), String::new()) {
+                Ok(true) => self.toast(format!("Saved \"{}\" to Personal Stickers.", item.name), false),
+                Ok(false) => self.toast(format!("Removed \"{}\" from Personal Stickers.", item.name), false),
+                Err(e) => self.toast(e, true),
+            }
+        }
+        if let Some((sid, fmt, sname)) = save_extra {
+            match self.personal_stickers.toggle_discord(sid, sname.clone(), fmt, "Saved from Server".into(), String::new()) {
+                Ok(true) => self.toast(format!("Saved \"{sname}\" to Personal Stickers."), false),
+                Ok(false) => self.toast(format!("Removed \"{sname}\" from Personal Stickers."), false),
+                Err(e) => self.toast(e, true),
+            }
+        }
         if toggle_more {
             if let Some(p) = self.sticker_popout.as_mut() {
                 p.show_more = !p.show_more;

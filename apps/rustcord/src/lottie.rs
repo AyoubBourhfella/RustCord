@@ -423,9 +423,10 @@ fn color(prop: &Value, t: f64, opacity: f32) -> Color {
 }
 
 fn gradient(item: &Value, t: f64, opacity: f32, tf: Transform) -> Option<Shader<'static>> {
-    let n = item["g"]["p"].as_u64().unwrap_or(0) as usize;
+    let n = usize::try_from(item["g"]["p"].as_u64().unwrap_or(0)).ok()?;
     let raw = value(&item["g"]["k"], t);
-    if n == 0 || raw.len() < n * 4 {
+    let color_vals = n.checked_mul(4)?;
+    if n == 0 || n > 256 || raw.len() < color_vals {
         return None;
     }
     // Colour stops, then (optionally) alpha stops.
@@ -464,9 +465,14 @@ fn gradient(item: &Value, t: f64, opacity: f32, tf: Transform) -> Option<Shader<
     }
 }
 
+const MAX_GROUP_DEPTH: usize = 32;
+
 /// Draw a shape group's items. Returns the group's geometry (with transforms)
 /// for styles further out. `trim` is a trim-paths range applying from outside.
-fn draw_items(items: &[Value], t: f64, tf: Transform, opacity: f32, px: &mut Pixmap, mask: Option<&Mask>, outer_trim: Option<(f64, f64)>) {
+fn draw_items(items: &[Value], t: f64, tf: Transform, opacity: f32, px: &mut Pixmap, mask: Option<&Mask>, outer_trim: Option<(f64, f64)>, depth: usize) {
+    if depth >= MAX_GROUP_DEPTH {
+        return;
+    }
     // The group's own transform ("tr", last).
     let (local, o) = items.iter().find(|i| i["ty"] == "tr").map_or((Transform::identity(), 1.0), |tr| transform(tr, t));
     let tf = tf.pre_concat(local);
@@ -528,7 +534,7 @@ fn draw_items(items: &[Value], t: f64, tf: Transform, opacity: f32, px: &mut Pix
     for (j, g) in groups.iter().enumerate() {
         if let Some(gi) = g {
             let sub = items[*gi]["it"].as_array().cloned().unwrap_or_default();
-            collected[j] = Some(group_geometry(&sub, t, tf, trim_here));
+            collected[j] = Some(group_geometry(&sub, t, tf, trim_here, depth + 1));
         }
     }
     for idx in (0..items.len()).rev() {
@@ -539,7 +545,7 @@ fn draw_items(items: &[Value], t: f64, tf: Transform, opacity: f32, px: &mut Pix
         match item["ty"].as_str().unwrap_or("") {
             "gr" => {
                 let sub = item["it"].as_array().cloned().unwrap_or_default();
-                draw_items(&sub, t, tf, opacity, px, mask, trim_here);
+                draw_items(&sub, t, tf, opacity, px, mask, trim_here, depth + 1);
             }
             "fl" | "st" | "gf" | "gs" => {
                 let geom = geometry_before(idx, &per_item, &collected);
@@ -601,7 +607,10 @@ fn draw_items(items: &[Value], t: f64, tf: Transform, opacity: f32, px: &mut Pix
 }
 
 /// A group's geometry (no drawing), for the styles of the group around it.
-fn group_geometry(items: &[Value], t: f64, tf: Transform, outer_trim: Option<(f64, f64)>) -> Vec<(Geom, Transform)> {
+fn group_geometry(items: &[Value], t: f64, tf: Transform, outer_trim: Option<(f64, f64)>, depth: usize) -> Vec<(Geom, Transform)> {
+    if depth >= MAX_GROUP_DEPTH {
+        return Vec::new();
+    }
     let (local, _) = items.iter().find(|i| i["ty"] == "tr").map_or((Transform::identity(), 1.0), |tr| transform(tr, t));
     let tf = tf.pre_concat(local);
     let mut out = Vec::new();
@@ -610,7 +619,7 @@ fn group_geometry(items: &[Value], t: f64, tf: Transform, outer_trim: Option<(f6
             continue;
         }
         match item["ty"].as_str().unwrap_or("") {
-            "gr" => out.extend(group_geometry(item["it"].as_array().map(|v| v.as_slice()).unwrap_or(&[]), t, tf, outer_trim)),
+            "gr" => out.extend(group_geometry(item["it"].as_array().map(|v| v.as_slice()).unwrap_or(&[]), t, tf, outer_trim, depth + 1)),
             _ => out.extend(item_geom(item, t).into_iter().map(|g| (g, tf))),
         }
     }
@@ -646,7 +655,7 @@ fn draw_layer(root: &Value, layers: &[Value], l: &Value, frame: f64, tf: Transfo
     match l["ty"].as_i64().unwrap_or(-1) {
         4 => {
             let items = l["shapes"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
-            draw_items(items, t, tfl, opacity, px, mask.as_ref(), None);
+            draw_items(items, t, tfl, opacity, px, mask.as_ref(), None, 0);
         }
         0 if depth < 8 => {
             let id = l["refId"].as_str().unwrap_or("");

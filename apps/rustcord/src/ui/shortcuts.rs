@@ -368,8 +368,16 @@ impl RustCord {
                 Action::ZoomIn => self.zoom_to(ctx, zoom_step(self.prefs.zoom, 0.1)),
                 Action::ZoomOut => self.zoom_to(ctx, zoom_step(self.prefs.zoom, -0.1)),
                 Action::ZoomReset => self.zoom_to(ctx, 1.0),
-                Action::Mute => self.toggle_self_mute(),
-                Action::Deafen => self.toggle_self_deaf(),
+                Action::Mute => {
+                    if !(cfg!(windows) && self.prefs.keybinds.toggle_mute == [0x11, 0x10, 0x4D]) {
+                        self.toggle_self_mute();
+                    }
+                }
+                Action::Deafen => {
+                    if !(cfg!(windows) && self.prefs.keybinds.toggle_deafen == [0x11, 0x10, 0x44]) {
+                        self.toggle_self_deaf();
+                    }
+                }
                 Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }
         }

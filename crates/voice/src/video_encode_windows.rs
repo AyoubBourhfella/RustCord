@@ -70,6 +70,8 @@ pub(crate) struct Config {
     pub max_bytes: usize,
     /// Pictures between periodic keyframes (GOP length).
     pub keyframe_interval: u32,
+    /// True for cameras (Baseline profile for universal WebRTC decode), false for screen share (Main).
+    pub camera: bool,
 }
 
 pub(crate) struct Encoder {
@@ -144,7 +146,12 @@ impl Encoder {
                 .SetUINT32(&MF_MT_AVG_BITRATE, config.bit_rate)
                 .map_err(|_| UNAVAILABLE)?;
             // Advisory: an encoder that rejects the attribute keeps its own default profile.
-            let _ = output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+            let profile = if config.camera {
+                eAVEncH264VProfile_Base.0 as u32
+            } else {
+                eAVEncH264VProfile_Main.0 as u32
+            };
+            let _ = output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
             transform
                 .SetOutputType(0, &output, 0)
                 .map_err(|_| UNAVAILABLE)?;

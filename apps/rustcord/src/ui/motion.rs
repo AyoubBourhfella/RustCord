@@ -142,7 +142,25 @@ thread_local! {
 }
 
 pub fn enabled() -> bool {
-    ENABLED.load(Relaxed) && !super::REDUCED_MOTION.load(Relaxed)
+    ENABLED.load(Relaxed) && !super::REDUCED_MOTION.load(Relaxed) && super::performance_mode() == 0
+}
+
+/// True while any closing animation layer is still drawing saved shapes.
+pub fn has_ghosts() -> bool {
+    STATE.with(|s| !s.borrow().ghosts.is_empty())
+}
+
+/// Drop cached mesh shapes whose GPU texture was already freed so closing ghost
+/// animations never trigger `egui_glow` missing-texture purple quads.
+fn strip_dead_textures(shape: &mut egui::Shape, alive: &impl Fn(egui::TextureId) -> bool) -> bool {
+    match shape {
+        egui::Shape::Mesh(mesh) => mesh.texture_id == egui::TextureId::default() || alive(mesh.texture_id),
+        egui::Shape::Vec(list) => {
+            list.retain_mut(|s| strip_dead_textures(s, alive));
+            !list.is_empty()
+        }
+        _ => true,
+    }
 }
 
 /// Say how the layer `ui` paints into moves (each frame it's shown). When
@@ -189,7 +207,7 @@ pub fn end_frame(ctx: &egui::Context) {
         m.areas()
             .visible_layer_ids()
             .into_iter()
-            .filter(|l| matches!(l.order, Order::Middle | Order::Foreground | Order::Tooltip) && !m.layer_transforms.contains_key(l))
+            .filter(|l| matches!(l.order, Order::Middle | Order::Foreground) && !m.layer_transforms.contains_key(l))
             .map(|l| (l, m.area_rect(l.id)))
             .collect()
     });
@@ -201,6 +219,7 @@ pub fn end_frame(ctx: &egui::Context) {
             return false;
         }
         let mut moving = false;
+        let tex_mgr = ctx.tex_manager();
         ctx.graphics_mut(|g| {
             for (layer, rect) in floating {
                 let Some(list) = g.get_mut(layer).filter(|l| !l.is_empty()) else { continue };
@@ -209,7 +228,17 @@ pub fn end_frame(ctx: &egui::Context) {
                     s.open.remove(&layer);
                     continue;
                 }
-                let rect = rect.unwrap_or(screen);
+                let rect = rect.unwrap_or_else(|| {
+                    let mut bounds = Rect::NOTHING;
+                    for c in list.all_entries() {
+                        let b = c.shape.visual_bounding_rect();
+                        if b.is_finite() && !b.is_negative() && b.width() > 0.0 && b.height() > 0.0 {
+                            bounds = bounds.union(b);
+                        }
+                    }
+                    let clamped = bounds.intersect(screen);
+                    if clamped.is_positive() { clamped } else { screen }
+                });
                 let open = s.open.entry(layer).or_insert_with(|| Open { motion, key, since: now, rect, last: Vec::new(), pass });
                 if open.key != key {
                     open.since = now;
@@ -222,7 +251,7 @@ pub fn end_frame(ctx: &egui::Context) {
                     open.last.extend(list.all_entries().cloned());
                 }
                 let spec = Spec::of(motion, layer.order, rect, screen);
-                let x = ((now - open.since) as f32 / spec.secs_in).clamp(0.0, 1.0);
+                let x = ((now - open.since).max(0.016) as f32 / spec.secs_in).clamp(0.0, 1.0);
                 if x < 1.0 {
                     let (transform, alpha) = spec.at(spec.ease(x), rect, true);
                     for i in 0..count {
@@ -239,29 +268,36 @@ pub fn end_frame(ctx: &egui::Context) {
                     s.ghosts.push(Ghost { layer, motion: o.motion, rect: o.rect, since: now, shapes: o.last });
                 }
             }
-            s.ghosts.retain(|gh| {
-                let spec = Spec::of(gh.motion, gh.layer.order, gh.rect, screen);
-                let x = ((now - gh.since) as f32 / spec.secs_out).clamp(0.0, 1.0);
-                if x >= 1.0 {
-                    return false;
-                }
-                let (transform, alpha) = spec.at(1.0 - spec.ease(x), gh.rect, false);
-                let list = g.entry(gh.layer);
-                for c in &gh.shapes {
-                    let mut shape = c.shape.clone();
-                    fade(&mut shape, alpha);
-                    shape.transform(transform);
-                    list.add(transform.mul_rect(c.clip_rect), shape);
-                }
-                moving = true;
-                true
-            });
+            if !s.ghosts.is_empty() {
+                let mgr = tex_mgr.read();
+                let alive = |id: egui::TextureId| mgr.meta(id).is_some();
+                s.ghosts.retain(|gh| {
+                    let spec = Spec::of(gh.motion, gh.layer.order, gh.rect, screen);
+                    let x = ((now - gh.since) as f32 / spec.secs_out).clamp(0.0, 1.0);
+                    if x >= 1.0 {
+                        return false;
+                    }
+                    let (transform, alpha) = spec.at(1.0 - spec.ease(x), gh.rect, false);
+                    let list = g.entry(gh.layer);
+                    for c in &gh.shapes {
+                        let mut shape = c.shape.clone();
+                        if !strip_dead_textures(&mut shape, &alive) {
+                            continue;
+                        }
+                        fade(&mut shape, alpha);
+                        shape.transform(transform);
+                        list.add(transform.mul_rect(c.clip_rect), shape);
+                    }
+                    moving = true;
+                    true
+                });
+            }
         });
         s.tags.clear();
         moving
     });
     if moving {
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 }
 
@@ -316,5 +352,35 @@ mod tests {
         assert!((t * rect.center() - rect.center()).length() < 0.001);
         // On the way out it shrinks back.
         assert_eq!(spec.at(0.0, rect, false).0.scaling, 0.7);
+    }
+
+    #[test]
+    fn end_frame_with_floating_layer_does_not_deadlock() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        // Two frames open so egui's previous-frame area list records the floating layer in `s.open`.
+        for t in [1.0, 1.02] {
+            raw.time = Some(t);
+            ctx.begin_pass(raw.clone());
+            egui::Area::new(egui::Id::new("test_motion_popup"))
+                .order(Order::Foreground)
+                .fixed_pos(egui::pos2(100.0, 100.0))
+                .show(&ctx, |ui| {
+                    ui.label("Popup");
+                });
+            end_frame(&ctx);
+            let _ = ctx.end_pass();
+        }
+
+        // Frame 3: close it so it transitions into `s.ghosts` and exercises `strip_dead_textures`.
+        raw.time = Some(1.04);
+        ctx.begin_pass(raw);
+        end_frame(&ctx);
+        let _ = ctx.end_pass();
+        assert!(has_ghosts());
     }
 }

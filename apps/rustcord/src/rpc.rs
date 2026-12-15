@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex};
 
 /// Biggest frame RustCord accepts (activities are a few hundred bytes).
 const MAX_FRAME: usize = 64 * 1024;
+/// Maximum simultaneous local RPC connections.
+const MAX_RPC_CLIENTS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub enum RpcEvent {
@@ -39,7 +41,7 @@ where
     let mut chosen = None;
     for n in 0..10 {
         let name = format!(r"\\.\pipe\discord-ipc-{n}");
-        if let Ok(server) = ServerOptions::new().first_pipe_instance(true).create(&name) {
+        if let Ok(server) = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name) {
             chosen = Some((name, server));
             break;
         }
@@ -49,18 +51,24 @@ where
         return;
     };
     log::info!("rpc: serving Rich Presence on {name}");
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_RPC_CLIENTS));
     let mut next = 1u64;
     loop {
         if let Err(e) = server.connect().await {
             log::warn!("rpc: accept failed: {e}");
-        } else {
+        } else if let Ok(permit) = permits.clone().try_acquire_owned() {
             let id = next;
             next += 1;
             let (user, on_event) = (user.clone(), on_event.clone());
             let conn = server;
-            tokio::spawn(async move { handle(conn, id, user, on_event).await });
+            tokio::spawn(async move {
+                let _permit = permit;
+                handle(conn, id, user, on_event).await;
+            });
+        } else {
+            log::warn!("rpc: too many local connections; rejecting new client");
         }
-        server = match ServerOptions::new().create(&name) {
+        server = match ServerOptions::new().reject_remote_clients(true).create(&name) {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("rpc: couldn't reopen {name}: {e}");
@@ -110,14 +118,22 @@ where
         }
     }
     log::info!("rpc: serving Rich Presence on {}", path.display());
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_RPC_CLIENTS));
     let mut next = 1u64;
     loop {
         match listener.accept().await {
             Ok((conn, _)) => {
-                let id = next;
-                next += 1;
-                let (user, on_event) = (user.clone(), on_event.clone());
-                tokio::spawn(async move { handle(conn, id, user, on_event).await });
+                if let Ok(permit) = permits.clone().try_acquire_owned() {
+                    let id = next;
+                    next += 1;
+                    let (user, on_event) = (user.clone(), on_event.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle(conn, id, user, on_event).await;
+                    });
+                } else {
+                    log::warn!("rpc: too many local connections; rejecting new client");
+                }
             }
             Err(e) => {
                 log::warn!("rpc: accept failed: {e}");

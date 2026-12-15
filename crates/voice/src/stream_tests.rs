@@ -4,6 +4,7 @@
 // modifications are under the same terms. See crates/voice/NOTICE.md.
 //! Device-free Go Live sender/viewer integration; no Discord connection or capture device.
 use super::*;
+use tokio::time::timeout;
 use crate::{
     crypto::Encryption,
     screen::{AudioChunk, EncodedFrame, Settings, SourceId, Video},
@@ -142,6 +143,7 @@ async fn exchange() {
             cursor: false,
             audio: true,
         },
+        live: None,
         frames,
         ready: ready.clone(),
         keyframe: keyframe.clone(),
@@ -422,15 +424,57 @@ async fn exchange() {
         (picture.width, picture.height, picture.rgba.len()),
         (320, 240, 320 * 240 * 4)
     );
-    send_ws.close(None).await.unwrap();
-    view_ws.close(None).await.unwrap();
+    // Verify stream resumes cleanly on a resumable close (4015) before terminal close.
+    send_ws
+        .send(Message::Close(Some(
+            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: 4015.into(),
+                reason: "synthetic server restart".into(),
+            },
+        )))
+        .await
+        .unwrap();
+    drop(send_ws);
+    let (tcp, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("stream must reconnect on resumable close")
+        .unwrap();
+    let mut send_ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let resume: Value = serde_json::from_str(message(&mut send_ws).await.to_text().unwrap()).unwrap();
+    assert_eq!(resume["op"], 7);
+    assert_eq!(resume["d"]["server_id"], "4");
+    event(&mut send_ws, json!({"op":8,"d":{"heartbeat_interval":5000}})).await;
+    event(&mut send_ws, json!({"op":9,"d":{}})).await;
+    // After resuming, sender re-announces its stream (op 12) and soundshare (op 5).
+    let mut reannounced = false;
+    for _ in 0..4 {
+        if let Message::Text(text) = message(&mut send_ws).await {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if v["op"] == 12 {
+                reannounced = true;
+                break;
+            }
+        }
+    }
+    assert!(reannounced, "sender must re-announce media after resume");
+    // Now test terminal close (4022).
+    for ws in [&mut send_ws, &mut view_ws] {
+        ws.send(Message::Close(Some(
+            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: 4022.into(),
+                reason: "terminated".into(),
+            },
+        )))
+        .await
+        .unwrap();
+    }
     assert_eq!(
         sender.await.unwrap(),
-        Err("Discord stream connection closed")
+        Err("Discord voice call was terminated (4022)")
     );
     assert_eq!(
         viewer.await.unwrap(),
-        Err("Discord stream connection closed")
+        Err("Discord voice call was terminated (4022)")
     );
     // Both reached readiness and reported heartbeat round trips.
     let collect = |statuses: &mut tokio::sync::mpsc::UnboundedReceiver<StreamStatus>| {
@@ -461,6 +505,7 @@ async fn capture_failure_ends_the_stream_with_its_reason() {
             cursor: false,
             audio: false,
         },
+        live: None,
         frames,
         ready: Arc::new(AtomicBool::new(false)),
         keyframe: Arc::new(AtomicBool::new(true)),

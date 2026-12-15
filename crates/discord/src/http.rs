@@ -373,6 +373,7 @@ impl Http {
         let client = Client::builder()
             .user_agent(crate::fingerprint::user_agent())
             .default_headers(discord_headers())
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
             .expect("failed to build HTTP client");
@@ -482,7 +483,7 @@ impl Http {
                 let mut message = parsed
                     .as_ref()
                     .and_then(|v| v.get("message").and_then(Value::as_str).map(String::from))
-                    .unwrap_or(text);
+                    .unwrap_or_else(|| text.chars().take(512).collect());
                 // "Invalid Form Body": say which fields and why.
                 let fields = parsed.as_ref().map(|v| form_errors(&v["errors"], "")).unwrap_or_default();
                 if !fields.is_empty() {

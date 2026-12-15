@@ -386,6 +386,9 @@ pub fn parse_color(input: &str) -> Option<Rgba> {
     let open = s.find('(')?;
     let func = &s[..open];
     let close = s.rfind(')')?;
+    if open + 1 > close {
+        return None;
+    }
     let args: Vec<&str> = s[open + 1..close]
         .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
         .filter(|a| !a.is_empty())
@@ -431,6 +434,9 @@ fn parse_alpha(a: &str) -> Option<u8> {
 }
 
 fn parse_hex(hex: &str) -> Option<Rgba> {
+    if !hex.is_ascii() {
+        return None;
+    }
     let digit = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|d| d * 17);
     let pair = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
     match hex.len() {

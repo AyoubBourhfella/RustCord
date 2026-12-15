@@ -45,6 +45,8 @@ struct Tile {
     me: bool,
     /// Being rung (DM calls): Discord's dimmed tile with a pulsing outline.
     ringing: bool,
+    /// Active soundboard effect triggered by this user.
+    sound_effect: Option<crate::ui::soundboard::ActiveSoundEffect>,
 }
 
 fn rgb(c: u32) -> Color32 {
@@ -308,7 +310,8 @@ impl RustCord {
                 let me_tile = Some(id) == me;
                 let streaming = !ringing && if me_tile { self.go_live.as_ref().is_some_and(|g| g.channel == channel) } else { flags.streaming };
                 let speaking = !ringing && self.is_speaking(id);
-                Tile { id, user, name, color, banner, muted, deafened, server: flags.server_muted, speaking, streaming, stream_preview: None, preview: None, me: me_tile, ringing }
+                let sound_effect = if ringing { None } else { self.soundboard_effect_for(id).cloned() };
+                Tile { id, user, name, color, banner, muted, deafened, server: flags.server_muted, speaking, streaming, stream_preview: None, preview: None, me: me_tile, ringing, sound_effect }
             })
             .collect()
     }
@@ -558,17 +561,15 @@ impl RustCord {
         let live = self.go_live.is_some();
         let can_share = live || self.can_go_live();
         let (fill, hover, tip) = if live {
-            (crate::golive::LIVE_RED, crate::golive::LIVE_RED.lerp_to_gamma(Color32::BLACK, 0.15), "Stop Streaming")
+            (crate::golive::LIVE_RED, crate::golive::LIVE_RED.lerp_to_gamma(Color32::BLACK, 0.15), "Change Stream Source / Quality · Right-click: Stop Streaming")
         } else {
             (Color32::TRANSPARENT, overlay(0.16), if can_share { "Share Your Screen" } else { "Share Your Screen (once you're connected)" })
         };
         let sr = square_button(ui, slot(1), egui::Id::new("call_share"), fill, hover, crate::golive::SCREEN, if can_share { Color32::WHITE } else { t.text_muted }, tip);
-        if sr.clicked() {
-            if live {
-                self.stop_go_live();
-            } else {
-                self.open_share_picker();
-            }
+        if sr.secondary_clicked() && live {
+            self.stop_go_live();
+        } else if sr.clicked() {
+            self.open_share_picker();
         }
         let sb_open = self.soundboard_open();
         let sb = slot(2);
@@ -747,6 +748,11 @@ fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Res
         paint_avatar(ui, av, tile.user.as_ref().map(|u| u.avatar_or_default(if size > 64.0 { 256 } else { 128 })), &tile.name);
         if s > 0.0 {
             p.circle_stroke(av.center(), size / 2.0 + 3.0, Stroke::new(3.0_f32, VOICE_GREEN.gamma_multiply(s)));
+        } else if let Some(fx) = &tile.sound_effect {
+            let a = fx.alpha();
+            if a > 0.0 {
+                p.circle_stroke(av.center(), size / 2.0 + 3.0, Stroke::new(3.0_f32, Color32::from_rgb(0x58, 0x65, 0xf2).gamma_multiply(a)));
+            }
         }
     }
     // Your own screen while you're live, over the avatar.
@@ -796,6 +802,34 @@ fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Res
     }
     let clip = ui.painter_at(pill.shrink2(vec2(6.0, 0.0)));
     paint_text_emoji(ui, &clip, pos2(x, pill.center().y), &tile.name, font, Color32::WHITE);
+    if let Some(fx) = &tile.sound_effect {
+        let a = fx.alpha();
+        if a > 0.0 && rect.width() >= 140.0 {
+            let fx_font = FontId::new(11.5, egui::FontFamily::Name(crate::style::BOLD.into()));
+            let label = fx.sound_name.clone();
+            let lw = p.layout_no_wrap(label.clone(), fx_font.clone(), Color32::WHITE).size().x;
+            let icon_space = if fx.emoji_id.is_some() || fx.emoji_name.is_some() { 20.0 } else { 18.0 };
+            let badge_w = (lw + icon_space + 16.0).min((rect.width() - 20.0).max(50.0));
+            let badge = Rect::from_min_size(pos2(rect.right() - 10.0 - badge_w, rect.top() + 10.0), vec2(badge_w, 24.0));
+            let blurple = Color32::from_rgb(0x58, 0x65, 0xf2).gamma_multiply(0.92 * a);
+            p.rect_filled(badge, 12.0, blurple);
+            p.rect_stroke(badge, 12.0, Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.35 * a)));
+            let mut bx = badge.left() + 8.0;
+            if let Some(eid) = fx.emoji_id {
+                let er = Rect::from_center_size(pos2(bx + 7.0, badge.center().y), vec2(15.0, 15.0));
+                egui::Image::new(format!("https://cdn.discordapp.com/emojis/{eid}.webp?size=48")).tint(Color32::WHITE.gamma_multiply(a)).paint_at(ui, er);
+                bx += 19.0;
+            } else if let Some(en) = &fx.emoji_name {
+                let er = paint_text_emoji(ui, &ui.painter_at(badge), pos2(bx, badge.center().y), en, FontId::proportional(13.0), Color32::WHITE.gamma_multiply(a));
+                bx = er.right() + 4.0;
+            } else {
+                p.text(pos2(bx + 6.0, badge.center().y), Align2::CENTER_CENTER, crate::ui::soundboard::SOUNDBOARD, icon_font(12.0), Color32::WHITE.gamma_multiply(a));
+                bx += 17.0;
+            }
+            let bclip = ui.painter_at(Rect::from_min_max(pos2(bx, badge.top()), pos2(badge.right() - 6.0, badge.bottom())));
+            paint_text_emoji(ui, &bclip, pos2(bx, badge.center().y), &label, fx_font, Color32::WHITE.gamma_multiply(a));
+        }
+    }
     resp.on_hover_text(&tile.name)
 }
 

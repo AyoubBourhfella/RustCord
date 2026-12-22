@@ -465,7 +465,24 @@ mod win {
         }
     }
 
-    /// Windows 11 rounds a frameless window's corners, enables immersive dark mode, and sets a dark class brush.
+    static ORIG_MAIN_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn main_window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        // Never let GDI erase the background over the OpenGL swapchain surface;
+        // doing so causes whole-window flashes on WGL/DWM during redraws or mouse moves.
+        if msg == WM_ERASEBKGND {
+            return 1;
+        }
+        let orig = ORIG_MAIN_WNDPROC.load(Ordering::Acquire);
+        if orig != 0 {
+            let prev: WNDPROC = std::mem::transmute(orig);
+            return CallWindowProcW(prev, hwnd, msg, wp, lp);
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+
+    /// Windows 11 rounds a frameless window's corners, enables immersive dark mode,
+    /// suppresses GDI background erases, and sets a dark class brush.
     pub fn round_corners(hwnd: isize) {
         use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
         use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
@@ -478,6 +495,12 @@ mod win {
             let brush = CreateSolidBrush(0x00221f1e);
             if !brush.is_null() {
                 SetClassLongPtrW(hwnd as HWND, GCLP_HBRBACKGROUND, brush as _);
+            }
+            if ORIG_MAIN_WNDPROC.load(Ordering::Acquire) == 0 {
+                let prev = SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, main_window_proc as *const () as isize);
+                if prev != 0 {
+                    ORIG_MAIN_WNDPROC.store(prev, Ordering::Release);
+                }
             }
         }
     }

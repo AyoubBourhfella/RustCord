@@ -758,9 +758,9 @@ pub fn apply_prefs(prefs: &LocalPrefs) {
     let perf = prefs.performance_mode.min(2);
     crate::ui::PERF_MODE.store(perf, Relaxed);
     let cursor_ms = match perf {
-        0 => 16,
-        1 => 33,
-        _ => 66,
+        0 => 0,
+        1 => 16,
+        _ => 33,
     };
     egui_winit::CURSOR_REPAINT_MS.store(cursor_ms, Relaxed);
 }

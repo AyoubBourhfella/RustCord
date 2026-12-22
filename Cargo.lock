@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "discord"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5364,7 +5364,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rencord"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "discord",
  "log",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "rustcord"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -5591,7 +5591,7 @@ dependencies = [
 
 [[package]]
 name = "rustcord-setup"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "embed-resource",
  "flate2",

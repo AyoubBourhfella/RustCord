@@ -104,6 +104,7 @@ fn main() -> eframe::Result<()> {
         .with_app_id("rustcord")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([940.0, 560.0])
+        .with_transparent(false)
         .with_icon(app_icon());
     // Discord's desktop app draws its own title bar. On macOS it keeps the
     // window's traffic lights, over the left end of that bar.

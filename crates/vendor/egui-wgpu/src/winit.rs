@@ -588,15 +588,23 @@ impl Painter {
 
         let output_frame = match output_frame {
             Ok(frame) => frame,
-            Err(err) => match (*self.configuration.on_surface_error)(err) {
-                SurfaceErrorAction::RecreateSurface => {
-                    Self::configure_surface(surface_state, render_state, &self.configuration);
-                    return (vsync_sec, None);
+            Err(err) => {
+                {
+                    let mut renderer = render_state.renderer.write();
+                    for id in &textures_delta.free {
+                        renderer.free_texture(id);
+                    }
                 }
-                SurfaceErrorAction::SkipFrame => {
-                    return (vsync_sec, None);
+                match (*self.configuration.on_surface_error)(err) {
+                    SurfaceErrorAction::RecreateSurface => {
+                        Self::configure_surface(surface_state, render_state, &self.configuration);
+                        return (vsync_sec, None);
+                    }
+                    SurfaceErrorAction::SkipFrame => {
+                        return (vsync_sec, None);
+                    }
                 }
-            },
+            }
         };
 
         {
@@ -668,13 +676,6 @@ impl Painter {
             );
         }
 
-        {
-            let mut renderer = render_state.renderer.write();
-            for id in &textures_delta.free {
-                renderer.free_texture(id);
-            }
-        }
-
         let encoded = {
             crate::profile_scope!("CommandEncoder::finish");
             encoder.finish()
@@ -690,6 +691,15 @@ impl Painter {
                 .submit(user_cmd_bufs.into_iter().chain([encoded]));
             vsync_sec += start.elapsed().as_secs_f32();
         };
+
+        // Free textures after submission so same-frame draw + drop (e.g. closing the share picker)
+        // never invalidates a texture referenced by the command buffer we just recorded.
+        {
+            let mut renderer = render_state.renderer.write();
+            for id in &textures_delta.free {
+                renderer.free_texture(id);
+            }
+        }
 
         let screenshot = if capture {
             self.screen_capture_state

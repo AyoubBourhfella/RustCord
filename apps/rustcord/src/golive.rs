@@ -1702,4 +1702,96 @@ mod tests {
         assert_eq!(RustCord::quality_label(&stats).as_deref(), Some("1440p 60FPS"));
         assert!(RustCord::quality_label(&voice::StreamStats::default()).is_none());
     }
+
+    #[test]
+    fn wgpu_same_frame_texture_free_and_reuse_do_not_panic() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("tokio runtime");
+        let wgpu = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor {
+            backends: if cfg!(windows) {
+                eframe::wgpu::Backends::DX12
+            } else {
+                eframe::wgpu::Backends::all()
+            },
+            ..Default::default()
+        });
+        let Some(adapter) = rt.block_on(wgpu.request_adapter(&eframe::wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("skipping wgpu regression test: no adapter available");
+            return;
+        };
+        let info = adapter.get_info();
+        eprintln!("running wgpu regression test on backend={:?} name={:?}", info.backend, info.name);
+        let (device, queue) = rt
+            .block_on(adapter.request_device(&eframe::wgpu::DeviceDescriptor::default(), None))
+            .expect("request_device");
+
+        let format = eframe::wgpu::TextureFormat::Bgra8Unorm;
+        let mut renderer = eframe::egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let target = device.create_texture(&eframe::wgpu::TextureDescriptor {
+            label: Some("golive_test_target"),
+            size: eframe::wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: eframe::wgpu::TextureDimension::D2,
+            format,
+            usage: eframe::wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&eframe::wgpu::TextureViewDescriptor::default());
+
+        let id = egui::epaint::TextureId::Managed(37);
+        let delta_a = egui::epaint::ImageDelta::full(
+            egui::ColorImage::new([4, 4], Color32::from_rgb(0x58, 0x65, 0xf2)),
+            egui::TextureOptions::LINEAR,
+        );
+        let delta_b = egui::epaint::ImageDelta::full(
+            egui::ColorImage::new([4, 4], Color32::from_rgb(0xed, 0x42, 0x45)),
+            egui::TextureOptions::LINEAR,
+        );
+        renderer.update_texture(&device, &queue, id, &delta_a);
+        // Same-size full update exercises in-place texture + bind group reuse.
+        renderer.update_texture(&device, &queue, id, &delta_b);
+
+        let mut mesh = egui::Mesh::with_texture(id);
+        mesh.add_rect_with_uv(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(64.0, 64.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let primitives = vec![egui::ClippedPrimitive {
+            clip_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(64.0, 64.0)),
+            primitive: egui::epaint::Primitive::Mesh(mesh),
+        }];
+        let screen = eframe::egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [64, 64],
+            pixels_per_point: 1.0,
+        };
+        let mut encoder = device.create_command_encoder(&eframe::wgpu::CommandEncoderDescriptor {
+            label: Some("golive_test_encoder"),
+        });
+        let user_cmd_bufs = renderer.update_buffers(&device, &queue, &mut encoder, &primitives, &screen);
+        {
+            let render_pass = encoder.begin_render_pass(&eframe::wgpu::RenderPassDescriptor {
+                label: Some("golive_test_pass"),
+                color_attachments: &[Some(eframe::wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: eframe::wgpu::Operations {
+                        load: eframe::wgpu::LoadOp::Clear(eframe::wgpu::Color::BLACK),
+                        store: eframe::wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            renderer.render(&mut render_pass.forget_lifetime(), &primitives, &screen);
+        }
+
+        // Directly reproduce the original ordering: free_texture before encoder.finish() / queue.submit().
+        renderer.free_texture(&id);
+        let encoded = encoder.finish();
+        queue.submit(user_cmd_bufs.into_iter().chain([encoded]));
+        device.poll(eframe::wgpu::Maintain::Wait);
+        assert!(renderer.texture(&id).is_none());
+    }
 }

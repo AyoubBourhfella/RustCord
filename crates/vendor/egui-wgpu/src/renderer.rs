@@ -725,22 +725,36 @@ impl Renderer {
                 },
             )
         } else {
-            // allocate a new texture
-            let texture = {
-                crate::profile_scope!("create_texture");
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label,
-                    size,
-                    mip_level_count,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb, // Minspec for wgpu WebGL emulation is WebGL2, so this should always be supported.
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
-                })
-            };
-            let origin = wgpu::Origin3d::ZERO;
-            (texture, origin, None)
+            let can_reuse = self.textures.get(&id).is_some_and(|existing| {
+                existing.options == Some(image_delta.options)
+                    && existing.texture.as_ref().is_some_and(|t| {
+                        t.width() == width
+                            && t.height() == height
+                            && t.mip_level_count() == mip_level_count
+                    })
+            });
+            if can_reuse {
+                let existing = self.textures.remove(&id).unwrap();
+                let texture = existing.texture.unwrap();
+                (texture, wgpu::Origin3d::ZERO, Some(existing.bind_group))
+            } else {
+                // allocate a new texture
+                let texture = {
+                    crate::profile_scope!("create_texture");
+                    device.create_texture(&wgpu::TextureDescriptor {
+                        label,
+                        size,
+                        mip_level_count,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8UnormSrgb, // Minspec for wgpu WebGL emulation is WebGL2, so this should always be supported.
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+                    })
+                };
+                let origin = wgpu::Origin3d::ZERO;
+                (texture, origin, None)
+            }
         };
 
         let bind_group = bind_group.unwrap_or_else(|| {
@@ -778,9 +792,11 @@ impl Renderer {
     }
 
     pub fn free_texture(&mut self, id: &epaint::TextureId) {
-        if let Some(texture) = self.textures.remove(id).and_then(|t| t.texture) {
-            texture.destroy();
-        }
+        // Drop our handle without calling `texture.destroy()`: wgpu-core reference-counts
+        // textures and bind groups across pending writes and in-flight submissions, destroying
+        // the raw GPU allocation automatically once the last Arc drops. Calling `destroy()`
+        // eagerly causes `DestroyedResourceError` on skipped or multi-viewport frames.
+        self.textures.remove(id);
     }
 
     /// Get the WGPU texture and bind group associated to a texture that has been allocated by egui.

@@ -83,14 +83,33 @@ fn entry_name(id: Id) -> String {
     format!("{LEGACY_ENTRY}:{id}")
 }
 
+/// Trim whitespace and optional surrounding quotes from a token, rejecting
+/// empty strings or strings containing whitespace/control characters.
+pub fn sanitize_token(token: &str) -> Option<String> {
+    let s = token.trim();
+    let s = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(s).trim();
+    (!s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control())).then(|| s.to_string())
+}
+
 /// The saved token of this account.
 pub fn token(id: Id) -> Option<String> {
-    entry(&entry_name(id))?.get_password().ok()
+    sanitize_token(&entry(&entry_name(id))?.get_password().ok()?)
 }
 
 fn store_token(id: Id, token: &str) {
-    if let Err(e) = entry(&entry_name(id)).ok_or(keyring::Error::NoEntry).and_then(|e| e.set_password(token)) {
-        log::warn!("accounts: couldn't keep the login in the OS credential store: {e}");
+    let Some(clean) = sanitize_token(token) else {
+        log::warn!("accounts: refused to save an empty or malformed token");
+        return;
+    };
+    let Some(e) = entry(&entry_name(id)) else {
+        log::warn!("accounts: couldn't open the OS credential store");
+        return;
+    };
+    if let Err(err) = e.set_password(&clean) {
+        let _ = e.delete_credential();
+        if let Err(retry_err) = e.set_password(&clean) {
+            log::warn!("accounts: couldn't keep the login in the OS credential store: {err} (retry: {retry_err})");
+        }
     }
 }
 
@@ -228,5 +247,16 @@ mod tests {
         assert_eq!(token_user(&format!("{first}.Gx1y2z.signature")), Some(Id(123456789012345678)));
         assert_eq!(token_user("not-a-token"), None);
         assert_eq!(token_user(""), None);
+    }
+
+    #[test]
+    fn sanitize_token_trims_and_rejects_invalid() {
+        assert_eq!(sanitize_token("  abc.def.ghi\r\n").as_deref(), Some("abc.def.ghi"));
+        assert_eq!(sanitize_token("\"abc.def.ghi\"").as_deref(), Some("abc.def.ghi"));
+        assert_eq!(sanitize_token("  \" abc.def.ghi \" ").as_deref(), Some("abc.def.ghi"));
+        assert_eq!(sanitize_token("abc def"), None);
+        assert_eq!(sanitize_token("abc\0def"), None);
+        assert_eq!(sanitize_token(""), None);
+        assert_eq!(sanitize_token("\"\""), None);
     }
 }

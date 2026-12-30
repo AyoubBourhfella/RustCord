@@ -845,6 +845,36 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     });
                 }
                 let (gtx, grx) = unbounded_channel();
+                {
+                    let auth_probing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let (http_probe, gtx_probe, em_probe) = (http.clone(), gtx.clone(), em.clone());
+                    http.set_on_unauthorized(move |sent_token| {
+                        if auth_probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            return;
+                        }
+                        let (http_probe, gtx_probe, em_probe, auth_probing) =
+                            (http_probe.clone(), gtx_probe.clone(), em_probe.clone(), auth_probing.clone());
+                        tokio::spawn(async move {
+                            // Give an in-flight READY/TokenRefreshed a moment to update `http`.
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            if http_probe.current_token() != sent_token {
+                                auth_probing.store(false, std::sync::atomic::Ordering::Release);
+                                return;
+                            }
+                            if matches!(http_probe.check_auth().await, Some(false))
+                                && http_probe.current_token() == sent_token
+                            {
+                                log::warn!("auth: Discord rejected the session token (401 on /users/@me); ending session");
+                                let _ = gtx_probe.send(GatewayCommand::Shutdown);
+                                em_probe.emit(Event::Gateway(GatewayEvent::AuthFailed));
+                                return;
+                            }
+                            // Cooldown so transient errors or endpoint-specific 401s never cause false logouts.
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            auth_probing.store(false, std::sync::atomic::Ordering::Release);
+                        });
+                    });
+                }
                 let (em2, http2, gtx2) = (em.clone(), http.clone(), gtx.clone());
                 tokio::spawn(async move {
                     // Connect with the status you had last time (cached); the
@@ -873,6 +903,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     log::info!("gateway: connecting");
                     let sent = presence.clone();
                     let emit = move |e: GatewayEvent| {
+                        if let GatewayEvent::TokenRefreshed(ref new_token) = e {
+                            // Update `Http` synchronously before `settings_from_ready` or UI bounce.
+                            http2.set_token(new_token.clone());
+                        }
                         if let GatewayEvent::Dispatch { name, data } = &e {
                             if name == "READY" {
                                 settings_from_ready(data, &sent, &gtx2, &http2, &em2);

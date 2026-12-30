@@ -42,6 +42,33 @@ impl ApiError {
     }
 }
 
+type UnauthorizedCallback = std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>;
+
+fn sanitize_token(token: &str) -> Option<String> {
+    let s = token.trim();
+    let s = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(s).trim();
+    (!s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control())).then(|| s.to_string())
+}
+
+fn is_invalid_token_401(status: StatusCode, code: Option<u64>, message: &str) -> bool {
+    status == StatusCode::UNAUTHORIZED && (code == Some(0) || (code.is_none() && message.contains("401")))
+}
+
+fn parse_api_error(text: &str) -> (Option<u64>, String) {
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let mut message = parsed
+        .as_ref()
+        .and_then(|v| v.get("message").and_then(Value::as_str).map(String::from))
+        .unwrap_or_else(|| text.chars().take(512).collect());
+    // "Invalid Form Body": say which fields and why.
+    let fields = parsed.as_ref().map(|v| form_errors(&v["errors"], "")).unwrap_or_default();
+    if !fields.is_empty() {
+        message = format!("{message} ({})", fields.join("; "));
+    }
+    let code = parsed.as_ref().and_then(|v| v["code"].as_u64());
+    (code, message)
+}
+
 #[derive(Clone)]
 pub struct Http {
     /// Talks to discord.com with the web client's headers.
@@ -52,6 +79,8 @@ pub struct Http {
     /// replaces it (READY's `auth_token`), the copies that tasks already hold
     /// send the new one too, never the one Discord has just retired.
     token: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// Called when a request hits a token-invalidating 401 (excluding MFA 60003).
+    on_unauthorized: std::sync::Arc<std::sync::RwLock<Option<UnauthorizedCallback>>>,
     /// Discord's token for your Spotify connection, kept a while (see `spotify`).
     pub(crate) spotify: std::sync::Arc<crate::spotify::TokenCache>,
 }
@@ -383,17 +412,80 @@ impl Http {
             .redirect(https_only_redirects())
             .build()
             .expect("failed to build HTTP client");
-        Self { client, plain, token: std::sync::Arc::new(std::sync::RwLock::new(token)), spotify: Default::default() }
+        Self {
+            client,
+            plain,
+            token: std::sync::Arc::new(std::sync::RwLock::new(token.and_then(|t| sanitize_token(&t)))),
+            on_unauthorized: Default::default(),
+            spotify: Default::default(),
+        }
     }
 
     /// Discord replaced the login token (see the gateway's `TokenRefreshed`):
     /// this client and every copy of it send the new one from now on.
     pub fn set_token(&self, token: String) {
-        *self.token.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token);
+        if let Some(clean) = sanitize_token(&token) {
+            *self.token.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(clean);
+        }
+    }
+
+    /// The token currently held by this client.
+    pub fn current_token(&self) -> Option<String> {
+        self.token()
+    }
+
+    /// Register a callback fired when a REST request receives a
+    /// token-invalidating 401 (with the token that was sent).
+    pub fn set_on_unauthorized(&self, f: impl Fn(Option<String>) + Send + Sync + 'static) {
+        *self.on_unauthorized.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::sync::Arc::new(f));
+    }
+
+    fn notify_unauthorized(&self, sent_token: Option<String>) {
+        let cb = self
+            .on_unauthorized
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = cb {
+            cb(sent_token);
+        }
     }
 
     fn token(&self) -> Option<String> {
         self.token.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Lightweight one-shot auth check against `/users/@me` with no retries
+    /// and without firing `on_unauthorized`.
+    /// - `Some(true)`: 2xx (session token is valid)
+    /// - `Some(false)`: token-invalidating 401
+    /// - `None`: transient/network/429/5xx/other error
+    pub async fn check_auth(&self) -> Option<bool> {
+        self.check_auth_at(API_BASE).await
+    }
+
+    async fn check_auth_at(&self, base_url: &str) -> Option<bool> {
+        let mut req = self.client.get(format!("{base_url}/users/@me"));
+        if let Some(token) = self.token() {
+            req = req.header("Authorization", token);
+        }
+        if let Some(locale) = account_locale() {
+            req = req.header("x-discord-locale", locale);
+        }
+        let resp = req.send().await.ok()?;
+        let status = resp.status();
+        if status.is_success() {
+            return Some(true);
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            let text = resp.text().await.unwrap_or_default();
+            let (code, message) = parse_api_error(&text);
+            if is_invalid_token_401(status, code, &message) {
+                return Some(false);
+            }
+        }
+        None
     }
 
     /// Client for non-Discord requests (themes, CDN files). Sends no token
@@ -415,17 +507,23 @@ impl Http {
     /// The request behind `request_with`; `held` is how long the caller
     /// already waited before it (history pacing), for the Request Log.
     async fn send_json(&self, method: Method, path: &str, body: Option<Value>, extra: &[(&str, String)], held: Duration) -> Result<Value> {
-        let url = format!("{API_BASE}{path}");
+        self.send_json_at(API_BASE, method, path, body, extra, held).await
+    }
+
+    async fn send_json_at(&self, base_url: &str, method: Method, path: &str, body: Option<Value>, extra: &[(&str, String)], held: Duration) -> Result<Value> {
+        let url = format!("{base_url}{path}");
         let route = ratelimit::route_key(&method, path);
         guard::note(&method, path, body.as_ref());
         let mut held = held;
+        let mut retried_auth = false;
         for attempt in 0..5 {
             let waiting = Instant::now();
             ratelimit::acquire(&route).await;
             let mut trace = Sent::start(&method, path, held + waiting.elapsed());
             held = Duration::ZERO;
+            let sent_token = self.token();
             let mut req = self.client.request(method.clone(), &url);
-            if let Some(token) = self.token() {
+            if let Some(token) = &sent_token {
                 req = req.header("Authorization", token);
             }
             if let Some(locale) = account_locale() {
@@ -479,17 +577,16 @@ impl Http {
             };
             Sent::done(&mut trace, Some(status.as_u16()), text.len(), None);
             if !status.is_success() {
-                let parsed = serde_json::from_str::<Value>(&text).ok();
-                let mut message = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("message").and_then(Value::as_str).map(String::from))
-                    .unwrap_or_else(|| text.chars().take(512).collect());
-                // "Invalid Form Body": say which fields and why.
-                let fields = parsed.as_ref().map(|v| form_errors(&v["errors"], "")).unwrap_or_default();
-                if !fields.is_empty() {
-                    message = format!("{message} ({})", fields.join("; "));
+                let (code, message) = parse_api_error(&text);
+                if status == StatusCode::UNAUTHORIZED {
+                    if !retried_auth && sent_token.is_some() && self.token() != sent_token {
+                        retried_auth = true;
+                        continue;
+                    }
+                    if is_invalid_token_401(status, code, &message) {
+                        self.notify_unauthorized(sent_token);
+                    }
                 }
-                let code = parsed.as_ref().and_then(|v| v["code"].as_u64());
                 return Err(ApiError { status: status.as_u16(), code, message }.into());
             }
             return Ok(if text.is_empty() {
@@ -508,6 +605,7 @@ impl Http {
         let url = format!("{API_BASE}{path}");
         let route = ratelimit::route_key(&Method::POST, path);
         guard::note(&Method::POST, path, None);
+        let mut retried_auth = false;
         for _ in 0..3 {
             let waiting = Instant::now();
             ratelimit::acquire(&route).await;
@@ -518,8 +616,9 @@ impl Http {
             }
             let (name, bytes, mime) = &file;
             form = form.part("file", Part::bytes(bytes.clone()).file_name(name.clone()).mime_str(mime)?);
+            let sent_token = self.token();
             let mut req = self.client.post(&url).multipart(form).timeout(Duration::from_secs(120));
-            if let Some(token) = self.token() {
+            if let Some(token) = &sent_token {
                 req = req.header("Authorization", token);
             }
             let (status, text) = match answer(req, &route, &mut trace).await? {
@@ -534,6 +633,15 @@ impl Http {
                     message = format!("{message} ({})", fields.join("; "));
                 }
                 let code = parsed.as_ref().and_then(|v| v["code"].as_u64());
+                if status == StatusCode::UNAUTHORIZED {
+                    if !retried_auth && sent_token.is_some() && self.token() != sent_token {
+                        retried_auth = true;
+                        continue;
+                    }
+                    if is_invalid_token_401(status, code, &message) {
+                        self.notify_unauthorized(sent_token);
+                    }
+                }
                 return Err(ApiError { status: status.as_u16(), code, message }.into());
             }
             return Ok(if text.is_empty() { Value::Null } else { serde_json::from_str(&text)? });
@@ -1238,5 +1346,91 @@ mod tests {
         let e = e.context("adding a friend");
         assert_eq!(ApiError::code_of(&e), Some(80013));
         assert_eq!(ApiError::code_of(&anyhow!("couldn't reach Discord")), None);
+    }
+
+    #[test]
+    fn invalid_token_401_excludes_mfa_and_forbidden() {
+        assert!(is_invalid_token_401(StatusCode::UNAUTHORIZED, Some(0), "401: Unauthorized"));
+        assert!(is_invalid_token_401(StatusCode::UNAUTHORIZED, None, "401: Unauthorized"));
+        assert!(!is_invalid_token_401(StatusCode::UNAUTHORIZED, Some(60003), "Two factor is required for this operation"));
+        assert!(!is_invalid_token_401(StatusCode::FORBIDDEN, Some(0), "Forbidden"));
+    }
+
+    #[test]
+    fn unauthorized_retries_after_token_rotation_and_notifies_only_for_invalid_token() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let http = Http::new(Some("old-token".into()));
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_cb = seen.clone();
+        http.set_on_unauthorized(move |tok| {
+            seen_cb.lock().unwrap().push(tok);
+        });
+
+        let http_srv = http.clone();
+        let server = std::thread::spawn(move || {
+            let read_req = |s: &mut std::net::TcpStream| {
+                let mut buf = [0u8; 4096];
+                let mut got = Vec::new();
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                String::from_utf8_lossy(&got).to_lowercase()
+            };
+            let reply = |s: &mut std::net::TcpStream, status: &str, body: &str| {
+                let resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                s.write_all(resp.as_bytes()).unwrap();
+            };
+
+            // 1) Simulate token rotating while the first request is in flight.
+            let (mut s1, _) = listener.accept().unwrap();
+            let h1 = read_req(&mut s1);
+            assert!(h1.contains("authorization: old-token"), "{h1}");
+            http_srv.set_token("new-token".into());
+            reply(&mut s1, "401 Unauthorized", r#"{"message":"401: Unauthorized","code":0}"#);
+
+            // 2) Retry arrives with the refreshed token and succeeds.
+            let (mut s2, _) = listener.accept().unwrap();
+            let h2 = read_req(&mut s2);
+            assert!(h2.contains("authorization: new-token"), "{h2}");
+            reply(&mut s2, "200 OK", r#"{"ok":true}"#);
+
+            // 3) Unchanged token hitting MFA 401 (60003) must NOT notify.
+            let (mut s3, _) = listener.accept().unwrap();
+            let _ = read_req(&mut s3);
+            reply(&mut s3, "401 Unauthorized", r#"{"message":"Two factor required","code":60003}"#);
+
+            // 4) Unchanged token hitting code:0 401 MUST notify.
+            let (mut s4, _) = listener.accept().unwrap();
+            let _ = read_req(&mut s4);
+            reply(&mut s4, "401 Unauthorized", r#"{"message":"401: Unauthorized","code":0}"#);
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let v = http.send_json_at(&base, Method::GET, "/test-rotate", None, &[], Duration::ZERO).await.unwrap();
+            assert_eq!(v["ok"], true);
+            assert!(seen.lock().unwrap().is_empty(), "rotation retry must not fire on_unauthorized");
+
+            let err = http.send_json_at(&base, Method::GET, "/test-mfa", None, &[], Duration::ZERO).await.unwrap_err();
+            assert_eq!(ApiError::code_of(&err), Some(60003));
+            assert!(seen.lock().unwrap().is_empty(), "MFA 60003 must not fire on_unauthorized");
+
+            let err = http.send_json_at(&base, Method::GET, "/test-invalid", None, &[], Duration::ZERO).await.unwrap_err();
+            assert_eq!(ApiError::code_of(&err), Some(0));
+            assert_eq!(*seen.lock().unwrap(), vec![Some("new-token".to_string())]);
+        });
+        server.join().unwrap();
     }
 }

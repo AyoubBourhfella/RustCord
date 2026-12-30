@@ -64,12 +64,33 @@
   const diag = post("diag:");
   const note = post("note:");
 
+  // Validate a Discord user session token (rejecting MFA tickets, WebAuthn/SSO
+  // JWTs, or malformed values that immediately fail with 401 Unauthorized).
+  const isUserToken = raw => {
+    if (typeof raw !== "string") return null;
+    let s = raw.trim();
+    if (s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"') s = s.slice(1, -1).trim();
+    if (s.length < 50 || s.length > 2048 || /\s/.test(s)) return null;
+    if (/^mfa\.[A-Za-z0-9_-]{40,}$/.test(s)) return s;
+    const parts = s.split(".");
+    if (parts.length !== 3 || !parts.every(p => p.length > 0 && /^[A-Za-z0-9_+/=-]+$/.test(p))) return null;
+    try {
+      let b64 = parts[0].replace(/-/g, "+").replace(/_/g, "/");
+      while (b64.length % 4 !== 0) b64 += "=";
+      const decoded = atob(b64);
+      if (/^\d{17,22}$/.test(decoded)) return s;
+    } catch {}
+    return null;
+  };
+
   // `how`: from the login answer, or from a request the page made with it.
   const deliver = (value, how) => {
-    if (delivered || suspended || typeof value !== "string" || value.length < 16 || value.length > 2048 || /\s/.test(value)) return;
+    if (delivered || suspended) return;
+    const clean = isUserToken(value);
+    if (!clean) return;
     delivered = true;
     diag("signed in (" + how + ")");
-    postIpc(capability + value);
+    postIpc(capability + clean);
     // Clear storage immediately so no token lingers in the shared WebContext.
     try { localStorage.clear(); } catch {}
   };
@@ -78,7 +99,7 @@
     let data = null;
     try { data = JSON.parse(text); } catch { return; }
     if (!data || typeof data !== "object") return;
-    if (typeof data.token === "string") {
+    if (status >= 200 && status < 300 && typeof data.token === "string") {
       // What Discord wants done before the account is used normally (such as
       // UPDATE_PASSWORD, which web asks for once connected): names only.
       const actions = Array.isArray(data.required_actions) ? data.required_actions.filter(a => /^[A-Z_]{1,48}$/.test(a)) : [];
@@ -113,8 +134,14 @@
   const wsSend = WebSocket.prototype.send;
   WebSocket.prototype.send = function(data) {
     if (!isGateway(this.url)) return wsSend.call(this, data);
+    let text = null;
+    if (typeof data === "string") {
+      text = data;
+    } else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+      try { text = new TextDecoder().decode(data); } catch {}
+    }
     let payload = null;
-    try { payload = typeof data === "string" ? JSON.parse(data) : null; } catch {}
+    try { payload = text ? JSON.parse(text) : null; } catch {}
     if (payload && (payload.op === 2 || payload.op === 6) && payload.d) deliver(payload.d.token, "gateway");
     if (!heldBack) {
       heldBack = true;
@@ -136,8 +163,9 @@
     return setHeader.call(this, name, value);
   };
   XMLHttpRequest.prototype.send = function(...args) {
-    if (isTracking(urls.get(this))) { failLocally(this); return; }
-    if (isAuth(urls.get(this))) {
+    const url = urls.get(this);
+    if (isTracking(url) || (delivered && allowed(url))) { failLocally(this); return; }
+    if (isAuth(url)) {
       this.addEventListener("load", () => {
         try { inspectAuth(this.status, typeof this.response === "string" ? this.response : this.responseText); } catch {}
       });
@@ -149,11 +177,12 @@
   const originalFetch = window.fetch;
   window.fetch = function(input, init) {
     const url = input instanceof Request ? input.url : input;
-    if (isTracking(url)) return Promise.reject(new TypeError("Failed to fetch"));
+    if (isTracking(url) || (delivered && allowed(url))) return Promise.reject(new TypeError("Failed to fetch"));
     if (allowed(url)) {
       const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
       deliver(headers.get("authorization"), "page request");
     }
+    if (delivered && allowed(url)) return Promise.reject(new TypeError("Failed to fetch"));
     const result = originalFetch.apply(this, arguments);
     if (isAuth(url)) {
       result.then(resp => resp.clone().text().then(text => inspectAuth(resp.status, text))).catch(() => {});

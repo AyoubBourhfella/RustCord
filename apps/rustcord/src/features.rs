@@ -1462,9 +1462,11 @@ impl RustCord {
     // ---- profiles ---------------------------------------------------------
 
     pub fn open_profile(&mut self, user: User, guild: Option<Id>, pos: Pos2) {
-        if !self.profiles.contains_key(&(user.id, guild)) || self.profiles.get(&(user.id, guild)).is_some_and(|r| r.is_err()) {
-            self.backend.send(Command::FetchProfile { user: user.id, guild });
+        if self.profiles.get(&(user.id, guild)).is_some_and(|r| r.is_err()) {
+            self.profiles.remove(&(user.id, guild));
+            self.profile_requested.remove(&(user.id, guild));
         }
+        self.want_profile(user.id, guild);
         // (A reply to their status left unfinished last time is forgotten.)
         self.ctx.data_mut(|d| d.remove::<String>(egui::Id::new(("status_reply", user.id.0))));
         self.profile = Some(ProfilePopout { user, guild, pos, opened_frame: self.frame(), dm_draft: String::new() });

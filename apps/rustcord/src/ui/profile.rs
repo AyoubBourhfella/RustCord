@@ -3011,6 +3011,10 @@ impl RustCord {
 
     /// The full profile, opened on a given tab (`TAB_*`).
     pub fn open_full_profile_on(&mut self, user: User, guild: Option<Id>, tab: u8) {
+        if self.profiles.get(&(user.id, guild)).is_some_and(|r| r.is_err()) {
+            self.profiles.remove(&(user.id, guild));
+            self.profile_requested.remove(&(user.id, guild));
+        }
         self.want_profile(user.id, guild);
         self.tag_picker = None;
         self.full_profile = Some(crate::features::FullProfile { user, guild, tab, opened_frame: self.ctx.cumulative_pass_nr() });

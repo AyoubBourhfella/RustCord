@@ -868,6 +868,12 @@ impl RustCord {
     /// password change): it is kept in Windows Credential Manager for next
     /// time, and its account becomes the active one.
     pub fn login_with_token(&mut self, token: String) {
+        let Some(token) = crate::accounts::sanitize_token(&token) else {
+            log::warn!("login: rejected empty or malformed session token");
+            self.login.notice = Some("Discord didn't return a valid session token. Try logging in again.".into());
+            self.screen = Screen::Login;
+            return;
+        };
         let account = crate::accounts::token_user(&token);
         // (The demo account has no login of its own.)
         if !self.demo {
@@ -890,6 +896,7 @@ impl RustCord {
     /// Start a session (replacing any running one). The account shows at
     /// once as it was last time, from its snapshot, while the gateway connects.
     fn start_session(&mut self, account: Option<Id>, token: String) {
+        self.clear_failed_fetches();
         self.session += 1;
         self.account = account;
         self.token = Some(token.clone());
@@ -898,6 +905,22 @@ impl RustCord {
         self.adding_account = false;
         self.screen = Screen::Main;
         self.backend.send(Command::Login { session: self.session, account, token });
+    }
+
+    /// Drop cached failed REST responses so refreshed or re-established
+    /// sessions automatically retry profiles, server cards, and API calls.
+    fn clear_failed_fetches(&mut self) {
+        let failed_profiles: Vec<(Id, Option<Id>)> = self
+            .profiles
+            .iter()
+            .filter_map(|(k, r)| r.is_err().then_some(*k))
+            .collect();
+        for k in failed_profiles {
+            self.profiles.remove(&k);
+            self.profile_requested.remove(&k);
+        }
+        self.guild_profiles.retain(|_, r| r.is_ok());
+        self.api_results.retain(|_, r| r.is_ok());
     }
 
     /// Switch to another saved account, as Discord's "Switch Accounts" does:
@@ -1383,6 +1406,13 @@ impl RustCord {
                     }
                     self.token = Some(token.clone());
                     self.backend.send(Command::Token(token));
+                    self.clear_failed_fetches();
+                    if let Some((u, g)) = self.profile.as_ref().map(|p| (p.user.id, p.guild)) {
+                        self.want_profile(u, g);
+                    }
+                    if let Some((u, g)) = self.full_profile.as_ref().map(|p| (p.user.id, p.guild)) {
+                        self.want_profile(u, g);
+                    }
                 }
                 GatewayEvent::Fatal(e) => {
                     log::error!("gateway: fatal: {e}");
@@ -1720,6 +1750,7 @@ impl RustCord {
     fn handle_dispatch(&mut self, name: &str, d: Value) {
         match name {
             "READY" => {
+                self.clear_failed_fetches();
                 self.gateway_session = d["session_id"].as_str().map(String::from);
                 // Discord's sounds: from the cache, or fetched from Discord now.
                 for url in self.audio.load_cues() {

@@ -381,11 +381,20 @@ impl RustCord {
             let Some(media) = e.thumbnail.as_ref().or(e.image.as_ref()).or(e.video.as_ref()) else { return };
             let (dw, dh) = dims(media, (400.0, 300.0));
             let (w, h) = fit(dw, dh, max_w, max_h);
-            let still = media_sized(ui, media, w, h);
+            let raw_still = media_sized(ui, media, w, h);
+            let still_path = raw_still.split(['?', '#']).next().unwrap_or(&raw_still).to_ascii_lowercase();
+            let still = if still_path.ends_with(".mp4") || still_path.ends_with(".webm") {
+                super::expression::poster(&raw_still)
+            } else if still_path.ends_with(".gif") && !raw_still.contains('#') {
+                // Keep egui's built-in GifLoader from hijacking the still thumbnail.
+                format!("{raw_still}#still")
+            } else {
+                raw_still
+            };
             // GIF embeds are looping MP4 clips: play the decoded frames
             // (still thumbnail until they're ready). Real GIFs play as GIFs.
             // While the clip loads, only the still shows: the GIF file some
-            // providers (Tenor, Giphy) also give as the thumbnail is megabytes
+            // providers (Klipy, Tenor, Giphy) also give as the thumbnail is megabytes
             // to fetch and decode, for a picture the clip replaces a moment
             // later. It plays only if the clip can't.
             let video = e.video_url();
@@ -393,7 +402,7 @@ impl RustCord {
                 Some(v) if !crate::video::failed(v) => crate::video::current_frame(ui.ctx(), v, super::animating()).unwrap_or_else(|| still.clone()),
                 _ => super::animated_or_still(ui, e.gif_url().as_deref(), &still, vec2(w, h)),
             };
-            let r = ui.add(egui::Image::new(url).fit_to_exact_size(vec2(w, h)).rounding(8.0).sense(Sense::click()));
+            let r = super::media_image(ui, url, vec2(w, h), 8.0, media.placeholder.as_deref());
             super::note_media(ui, &r, &e.gif_url().unwrap_or_else(|| still.clone()), e.url.as_deref().unwrap_or(&media.url));
             if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 let image = e.gif_url().unwrap_or_else(|| still.clone());

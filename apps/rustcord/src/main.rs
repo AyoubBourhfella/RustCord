@@ -112,7 +112,44 @@ fn main() -> eframe::Result<()> {
     let viewport = viewport.with_decorations(false);
     #[cfg(target_os = "macos")]
     let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        // On Windows, request DX12 directly for native DXGI flip-discard presentation
+        // (wgpu 22 enumerates Vulkan before DX12 when both are enabled).
+        supported_backends: eframe::wgpu::util::backend_bits_from_env().unwrap_or(if cfg!(windows) {
+            eframe::wgpu::Backends::DX12
+        } else {
+            eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL
+        }),
+        power_preference: eframe::wgpu::util::power_preference_from_env()
+            .unwrap_or(eframe::wgpu::PowerPreference::None),
+        device_descriptor: std::sync::Arc::new(|adapter| {
+            let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+                eframe::wgpu::Limits::downlevel_webgl2_defaults()
+            } else {
+                eframe::wgpu::Limits::default()
+            };
+            let mut required_features = eframe::wgpu::Features::default();
+            if adapter.features().contains(eframe::wgpu::Features::DUAL_SOURCE_BLENDING) {
+                required_features |= eframe::wgpu::Features::DUAL_SOURCE_BLENDING;
+            }
+            eframe::wgpu::DeviceDescriptor {
+                label: Some("rustcord wgpu device"),
+                required_features,
+                required_limits: eframe::wgpu::Limits {
+                    max_texture_dimension_2d: 8192,
+                    ..base_limits
+                },
+                memory_hints: eframe::wgpu::MemoryHints::default(),
+            }
+        }),
+        ..Default::default()
+    };
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
+        ..Default::default()
+    };
 
     let result = eframe::run_native(
         "RustCord",

@@ -8,7 +8,7 @@ mod compose_tools;
 mod connections;
 mod embeds;
 pub mod reactions;
-mod expression;
+pub(crate) mod expression;
 pub mod forum;
 mod friends;
 pub mod friend_nickname;
@@ -685,8 +685,7 @@ pub fn set_animating(on: bool) {
 }
 
 pub fn animating() -> bool {
-    performance_mode() < 2
-        && ANIMATE.load(std::sync::atomic::Ordering::Relaxed)
+    ANIMATE.load(std::sync::atomic::Ordering::Relaxed)
         && !REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -786,21 +785,33 @@ pub fn time_fmt() -> &'static str {
 /// Anything that isn't a GIF comes back as it is. (A GIF's bare address
 /// shows its first frame too; nothing but the player plays GIFs.)
 pub fn anim(url: &str) -> String {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    if !path.ends_with(".gif") {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
+    let is_gif = path.ends_with(".gif") || lower.contains("format=gif");
+    if !is_gif {
         return url.to_string();
     }
+    anim_gif(url)
+}
+
+/// Like [`anim`], for URLs already known to be GIFs (e.g. from `content_type`),
+/// even when the URL itself has no `.gif` suffix.
+pub fn anim_gif(url: &str) -> String {
     let base = url.split('#').next().unwrap_or(url);
     // First frame as a plain image (decoded in the background) while the
     // animation loads, or when animations are paused. Discord's CDN serves
     // that frame as its own small PNG for avatars, banners, icons and emoji,
     // so the card fills in at once instead of waiting for the whole GIF.
-    let cdn_still = base.starts_with("https://cdn.discordapp.com/")
+    let raw_path = base.split('?').next().unwrap_or(base);
+    let cdn_still = base.len() >= 27
+        && base[..27].eq_ignore_ascii_case("https://cdn.discordapp.com/")
+        && raw_path.len() >= 4
+        && raw_path[raw_path.len() - 4..].eq_ignore_ascii_case(".gif")
         && ["/avatars/", "/banners/", "/icons/", "/emojis/", "/role-icons/", "/guild-tag-badges/"].iter().any(|p| base.contains(p));
     let still = if cdn_still {
         match base.split_once('?') {
-            Some((p, q)) => format!("{}.png?{q}", p.trim_end_matches(".gif")),
-            None => format!("{}.png", base.trim_end_matches(".gif")),
+            Some((p, q)) => format!("{}.png?{q}", &p[..p.len() - 4]),
+            None => format!("{}.png", &base[..base.len() - 4]),
         }
     } else {
         // (The same file the player fetches: one download for both.)
@@ -1303,13 +1314,25 @@ pub fn fill_squircle(painter: &egui::Painter, r: Rect, color: Color32) {
 /// and the member list do, the messages, the message box and the account
 /// panel don't, and their text is visibly softer and free of colour fringes.
 pub fn gray_text(ui: &Ui, on: bool) {
+    use std::any::Any;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, OnceLock};
-    type Callback = Arc<eframe::egui_glow::CallbackFn>;
+    struct GrayTextCallback(bool);
+    impl eframe::egui_wgpu::CallbackTrait for GrayTextCallback {
+        fn paint(
+            &self,
+            _info: egui::PaintCallbackInfo,
+            _render_pass: &mut eframe::wgpu::RenderPass<'static>,
+            _callback_resources: &eframe::egui_wgpu::CallbackResources,
+        ) {
+            eframe::egui_wgpu::TEXT_GRAY.store(self.0, Ordering::Relaxed);
+        }
+    }
+    type Callback = Arc<dyn Any + Send + Sync>;
     static CALLBACKS: OnceLock<(Callback, Callback)> = OnceLock::new();
     let (start, end) = CALLBACKS.get_or_init(|| {
-        let switch = |on: bool| Arc::new(eframe::egui_glow::CallbackFn::new(move |_, _| eframe::egui_glow::painter::TEXT_GRAY.store(on, Ordering::Relaxed)));
-        (switch(true), switch(false))
+        let make = |on: bool| eframe::egui_wgpu::Callback::new_paint_callback(Rect::NOTHING, GrayTextCallback(on)).callback;
+        (make(true), make(false))
     });
     // Over the whole window, so the switch is never clipped away.
     let rect = ui.ctx().screen_rect();
@@ -2329,5 +2352,22 @@ mod name_gradient_tests {
         assert!(near(to_right_bottom(egui::pos2(0.0, 24.0), size), 0.5));
         // Halfway down a wide name, it runs a quarter to three quarters.
         assert!(near(to_right_bottom(egui::pos2(0.0, 12.0), size), 0.25));
+    }
+
+    #[test]
+    fn anim_handles_uppercase_and_format_gif() {
+        use super::{anim, anim_gif, animating, set_animating, PERF_MODE, REDUCED_MOTION};
+        use std::sync::atomic::Ordering::Relaxed;
+        PERF_MODE.store(2, Relaxed);
+        REDUCED_MOTION.store(false, Relaxed);
+        set_animating(true);
+        assert!(animating(), "GIFs still animate in Ultra performance mode");
+        set_animating(false);
+        assert!(!animating());
+        assert_eq!(anim("https://example.com/photo.png"), "https://example.com/photo.png");
+        assert_eq!(anim("https://cdn.discordapp.com/avatars/1/a_abc.GIF?size=128"), "https://cdn.discordapp.com/avatars/1/a_abc.png?size=128");
+        assert_eq!(anim("https://example.com/clip?format=gif"), "https://example.com/clip?format=gif#still");
+        assert_eq!(anim_gif("https://cdn.discordapp.com/attachments/1/2/anim?ex=1"), "https://cdn.discordapp.com/attachments/1/2/anim?ex=1#still");
+        PERF_MODE.store(0, Relaxed);
     }
 }

@@ -11,7 +11,7 @@ rencord = { path = "../../crates/rencord" }
 voice = { path = "../../crates/voice" }
 chrono = "0.4"
 directories = "5"
-eframe = "0.29"
+eframe = { version = "0.29", default-features = false, features = ["accesskit", "default_fonts", "wayland", "x11", "wgpu"] }
 egui-winit = { version = "0.29", default-features = false }
 egui_extras = { version = "0.29", features = ["image", "gif", "svg", "datepicker"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
@@ -81,6 +81,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
 
 [target.'cfg(windows)'.dependencies]
+# Enable DirectX 12 in wgpu (eframe 0.29 disables wgpu's default features, which omits dx12).
+wgpu = { version = "22.1", default-features = false, features = ["dx12"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry",
     # Sealing the on-disk caches (DPAPI, see src/cache.rs).
     "Win32_Security", "Win32_Security_Cryptography"] }

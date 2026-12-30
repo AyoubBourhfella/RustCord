@@ -564,7 +564,8 @@ impl NetImages {
             .build()
             .expect("image runtime");
         let client = reqwest::Client::builder()
-            .user_agent(concat!("RustCord/", env!("CARGO_PKG_VERSION")))
+            // Standard browser User-Agent so GIF CDNs (Klipy/Tenor/Giphy/Cloudflare) don't 403-block fetches.
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(MAX_CONCURRENT)
             // Only https addresses are fetched; a redirect can't lead to http.

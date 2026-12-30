@@ -564,6 +564,7 @@ impl RustCord {
         crate::net_images::LruTextures::install(&cc.egui_ctx);
         crate::net_images::FastImages::install(&cc.egui_ctx);
         crate::video::install(&cc.egui_ctx);
+        crate::ui::expression::install_posters(&cc.egui_ctx);
         crate::emoji::install_text_emoji(&cc.egui_ctx);
         style::install_fonts(&cc.egui_ctx);
         style::use_system_scroll_speed(&cc.egui_ctx);
@@ -585,18 +586,23 @@ impl RustCord {
         crate::emoji::set_skin_tone(prefs.skin_tone);
         crate::features::apply_zoom(&cc.egui_ctx, prefs.zoom);
         crate::features::apply_prefs(&prefs);
-        if let Some(gl) = cc.gl.as_ref() {
-            use eframe::glow::HasContext as _;
-            // SAFETY: `cc.gl` is the live, current OpenGL context during app creation.
-            let (vendor, renderer, version) = unsafe {
-                (
-                    gl.get_parameter_string(eframe::glow::VENDOR),
-                    gl.get_parameter_string(eframe::glow::RENDERER),
-                    gl.get_parameter_string(eframe::glow::VERSION),
-                )
+        if let Some(wgpu) = cc.wgpu_render_state.as_ref() {
+            let info = wgpu.adapter.get_info();
+            let backend = format!("{:?}", info.backend);
+            let driver = if info.driver_info.is_empty() {
+                info.driver.clone()
+            } else if info.driver.is_empty() {
+                info.driver_info.clone()
+            } else {
+                format!("{} ({})", info.driver, info.driver_info)
             };
-            log::info!("graphics: GL vendor={vendor:?} renderer={renderer:?} version={version:?}");
-            crate::diagnostics::resource_log::set_gpu_info(vendor, renderer, version);
+            let dual_source = wgpu.device.features().contains(eframe::wgpu::Features::DUAL_SOURCE_BLENDING);
+            log::info!(
+                "graphics: wgpu backend={backend} device_type={:?} name={:?} driver={driver:?} dual_source={dual_source}",
+                info.device_type,
+                info.name
+            );
+            crate::diagnostics::resource_log::set_gpu_info(format!("{backend} ({:?})", info.device_type), info.name, driver);
         }
         let Launch { accounts, session } = launch;
         let nav = crate::features::load_nav(crate::features::nav_file(session.as_ref().map(|(id, _)| *id)).as_deref());
@@ -3994,7 +4000,7 @@ impl eframe::App for RustCord {
         self.autoscroll.filter(raw, !crate::hotkey::is_push_to_talk(crate::hotkey::MIDDLE_BUTTON));
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         if self.window_hidden && self.hwnd != 0 {
             crate::tray::restore_rect_before_exit(self.hwnd);
         }

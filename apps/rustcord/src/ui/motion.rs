@@ -151,7 +151,7 @@ pub fn has_ghosts() -> bool {
 }
 
 /// Drop cached mesh shapes whose GPU texture was already freed so closing ghost
-/// animations never trigger `egui_glow` missing-texture purple quads.
+/// animations never trigger missing-texture warnings or artifacts.
 fn strip_dead_textures(shape: &mut egui::Shape, alive: &impl Fn(egui::TextureId) -> bool) -> bool {
     match shape {
         egui::Shape::Mesh(mesh) => mesh.texture_id == egui::TextureId::default() || alive(mesh.texture_id),

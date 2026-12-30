@@ -2859,7 +2859,7 @@ impl RustCord {
         let perf_choices = [
             (0u8, "Normal", "Full visual experience with smooth animations, GIFs, Nitro gradients, and standard cache sizes."),
             (1u8, "Eco", "Reduces CPU, GPU, and RAM usage: disables popout animations and typing-dot loops, lowers GIF framerate and hover repaints, and halves cache budgets."),
-            (2u8, "Ultra", "Maximum resource saving: pauses all animations, uses flat surfaces instead of gradients, minimal cache budgets, and aggressive memory trimming."),
+            (2u8, "Ultra", "Maximum resource saving: low-FPS GIFs, pauses UI/emoji/sticker animations, uses flat surfaces instead of gradients, minimal cache budgets, and aggressive memory trimming."),
         ];
         let mut picked_perf = None;
         for (mode, title, desc) in perf_choices {

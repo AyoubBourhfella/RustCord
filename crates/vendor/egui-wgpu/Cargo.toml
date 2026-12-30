@@ -12,21 +12,25 @@
 [package]
 edition = "2021"
 rust-version = "1.76"
-name = "egui_glow"
+name = "egui-wgpu"
 version = "0.29.1"
-authors = ["Emil Ernerfeldt <emil.ernerfeldt@gmail.com>"]
+authors = [
+    "Nils Hasenbanck <nils@hasenbanck.de>",
+    "embotech <opensource@embotech.com>",
+    "Emil Ernerfeldt <emil.ernerfeldt@gmail.com>",
+]
 include = [
     "../LICENSE-APACHE",
     "../LICENSE-MIT",
     "**/*.rs",
+    "**/*.wgsl",
     "Cargo.toml",
-    "src/shader/*.glsl",
 ]
-description = "Bindings for using egui natively using the glow library"
-homepage = "https://github.com/emilk/egui/tree/master/crates/egui_glow"
+description = "Bindings for using egui natively using the wgpu library"
+homepage = "https://github.com/emilk/egui/tree/master/crates/egui-wgpu"
 readme = "README.md"
 keywords = [
-    "glow",
+    "wgpu",
     "egui",
     "gui",
     "gamedev",
@@ -36,18 +40,11 @@ categories = [
     "game-development",
 ]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/emilk/egui/tree/master/crates/egui_glow"
+repository = "https://github.com/emilk/egui/tree/master/crates/egui-wgpu"
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--generate-link-to-definition"]
-
-[[example]]
-name = "pure_glow"
-required-features = [
-    "winit",
-    "egui/default_fonts",
-]
 
 [dependencies.ahash]
 version = "0.8.11"
@@ -62,66 +59,50 @@ version = "1.7.2"
 
 [dependencies.document-features]
 version = " 0.2.8"
-optional = true
 
 [dependencies.egui]
 version = "0.29.1"
+default-features = false
+
+[dependencies.epaint]
+version = "0.29.1"
 features = ["bytemuck"]
 default-features = false
-
-[dependencies.egui-winit]
-version = "0.29.1"
-optional = true
-default-features = false
-
-[dependencies.glow]
-version = "0.14"
 
 [dependencies.log]
 version = "0.4"
 features = ["std"]
 
-[dependencies.memoffset]
-version = "0.9"
+[dependencies.thiserror]
+version = "1.0.37"
 
-[dev-dependencies.glutin]
-version = "0.32.0"
-
-[dev-dependencies.glutin-winit]
+[dependencies.type-map]
 version = "0.5.0"
 
+[dependencies.web-time]
+version = "1.1.0"
+
+[dependencies.wgpu]
+version = "22.1.0"
+features = ["wgsl"]
+default-features = false
+
+[dependencies.winit]
+version = "0.30.5"
+optional = true
+default-features = false
+
 [features]
-clipboard = ["egui-winit?/clipboard"]
-default = []
-links = ["egui-winit?/links"]
-puffin = [
-    "dep:puffin",
-    "egui-winit?/puffin",
-    "egui/puffin",
-]
+default = ["fragile-send-sync-non-atomic-wasm"]
+fragile-send-sync-non-atomic-wasm = ["wgpu/fragile-send-sync-non-atomic-wasm"]
+puffin = ["dep:puffin"]
 wayland = ["winit?/wayland"]
-winit = [
-    "egui-winit",
-    "dep:winit",
-]
+winit = ["dep:winit"]
 x11 = ["winit?/x11"]
 
 [target."cfg(not(target_arch = \"wasm32\"))".dependencies.puffin]
 version = "0.19"
 optional = true
-
-[target."cfg(not(target_arch = \"wasm32\"))".dependencies.winit]
-version = "0.30.5"
-features = ["rwh_06"]
-optional = true
-default-features = false
-
-[target."cfg(target_arch = \"wasm32\")".dependencies.wasm-bindgen]
-version = "0.2"
-
-[target."cfg(target_arch = \"wasm32\")".dependencies.web-sys]
-version = "0.3.70"
-features = ["console"]
 
 [lints.clippy]
 as_ptr_cast_mut = "warn"

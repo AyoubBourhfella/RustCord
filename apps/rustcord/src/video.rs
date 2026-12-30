@@ -319,7 +319,7 @@ pub fn install(ctx: &egui::Context) {
                     State::Ready(Arc::new(clip), Instant::now())
                 }
                 Err(e) => {
-                    log::debug!("animation decode failed for {}: {e}", crate::net_images::log_url(&key));
+                    log::warn!("animation decode failed for {}: {e}", crate::net_images::log_url(&key));
                     State::Failed(e)
                 }
             };
@@ -549,7 +549,12 @@ impl ImageLoader for VideoLoader {
                 }
                 Ok(ImagePoll::Pending { size: None })
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                if let Ok(mut c) = self.clips.lock() {
+                    c.insert(base.to_string(), State::Failed(e.to_string()));
+                }
+                Err(e)
+            }
         }
     }
 
@@ -621,6 +626,16 @@ unsafe fn open_reader(src: MediaSrc, attrs: Option<&windows::Win32::Media::Media
         MediaSrc::Bytes(bytes) => {
             let stream = SHCreateMemStream(Some(bytes)).ok_or("couldn't wrap the video in memory")?;
             let bs = MFCreateMFByteStreamOnStream(&stream).map_err(e)?;
+            // Hint container type so Media Foundation can select the right source handler for memory streams.
+            if let Ok(bs_attrs) = windows::core::Interface::cast::<IMFAttributes>(&bs) {
+                let (mime, name) = if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+                    ("video/webm", "clip.webm")
+                } else {
+                    ("video/mp4", "clip.mp4")
+                };
+                let _ = bs_attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &windows::core::HSTRING::from(mime));
+                let _ = bs_attrs.SetString(&MF_BYTESTREAM_ORIGIN_NAME, &windows::core::HSTRING::from(name));
+            }
             MFCreateSourceReaderFromByteStream(&bs, attrs).map_err(e)
         }
         MediaSrc::Url(url) => {

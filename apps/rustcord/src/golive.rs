@@ -126,6 +126,10 @@ pub struct GoLiveUi {
     /// Discord's grid view: no stage, every tile the same size, the streams
     /// you watch playing in theirs.
     pub stream_grid: bool,
+    /// Hide the participant tile strip while watching a stream on the stage.
+    pub hide_strip: bool,
+    /// Toggle the translucent Stream Info overlay card (off until clicked).
+    pub show_info: bool,
 }
 
 /// What happened to one stream on the stage this frame.
@@ -134,6 +138,109 @@ struct StreamCell {
     double_clicked: bool,
     close: bool,
     menu_at: Option<egui::Pos2>,
+    toggle_info: bool,
+    toggle_strip: bool,
+    toggle_grid: bool,
+    toggle_fullscreen: bool,
+    set_volume: Option<(f32, bool)>,
+}
+
+/// Rounded top or bottom gradient scrim for video HUD overlays.
+fn paint_scrim(p: &egui::Painter, rect: Rect, r: f32, edge_alpha: u8, from_top: bool) {
+    if edge_alpha == 0 || rect.height() <= 0.0 || rect.width() <= 0.0 {
+        return;
+    }
+    let r = r.min(rect.width() / 2.0).min(rect.height());
+    let at = |y: f32| {
+        let t = ((y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let k = if from_top { (1.0 - t).powf(1.35) } else { t.powf(1.35) };
+        Color32::from_black_alpha((f32::from(edge_alpha) * k).round() as u8)
+    };
+    let mut mesh = egui::Mesh::default();
+    let mid = rect.center();
+    mesh.colored_vertex(mid, at(mid.y));
+    const STEPS: usize = 6;
+    let corners = if from_top {
+        vec![
+            pos2(rect.right(), rect.bottom()),
+            pos2(rect.left(), rect.bottom()),
+        ]
+    } else {
+        vec![
+            pos2(rect.left(), rect.top()),
+            pos2(rect.right(), rect.top()),
+        ]
+    };
+    let rounded_corners = if from_top {
+        [(pos2(rect.left() + r, rect.top() + r), 180.0_f32), (pos2(rect.right() - r, rect.top() + r), 270.0_f32)]
+    } else {
+        [(pos2(rect.right() - r, rect.bottom() - r), 0.0_f32), (pos2(rect.left() + r, rect.bottom() - r), 90.0_f32)]
+    };
+    for pt in corners {
+        mesh.colored_vertex(pt, at(pt.y));
+    }
+    for (c, start) in rounded_corners {
+        for i in 0..=STEPS {
+            let a = (start + 90.0 * i as f32 / STEPS as f32).to_radians();
+            let pt = pos2(c.x + r * a.cos(), c.y + r * a.sin());
+            mesh.colored_vertex(pt, at(pt.y));
+        }
+    }
+    let n = mesh.vertices.len() as u32;
+    for i in 1..n - 1 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    mesh.add_triangle(0, n - 1, 1);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Draw a sleek Stream Info glass card at `anchor_top_right` or `anchor_top_left`.
+#[allow(clippy::too_many_arguments)]
+fn paint_stream_info_card(p: &egui::Painter, anchor: egui::Pos2, align_right: bool, stats: &voice::StreamStats, size: (u32, u32), alpha: f32) {
+    let bold = |size: f32| FontId::new(size, egui::FontFamily::Name(crate::style::BOLD.into()));
+    let rows = [
+        ("Codec", if stats.codec.is_empty() { "H264".to_string() } else { stats.codec.to_string() }),
+        ("Resolution", if stats.width > 0 { format!("{} × {}", stats.width, stats.height) } else { format!("{} × {}", size.0, size.1) }),
+        ("Frame Rate", if stats.fps > 0.0 { format!("{:.0} fps", stats.fps) } else { "–".into() }),
+    ];
+    let mut extra: Vec<(&str, String)> = Vec::new();
+    if stats.bitrate_kbps > 0 {
+        extra.push(("Bitrate", format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0)));
+    }
+    if !stats.engine.is_empty() {
+        extra.push(("Decoder", stats.engine.to_string()));
+    }
+    let lines = 1 + rows.len() + extra.len();
+    let w = 224.0;
+    let h = 18.0 + 21.0 * lines as f32;
+    let min = if align_right { pos2(anchor.x - w, anchor.y) } else { anchor };
+    let card = Rect::from_min_size(min, vec2(w, h));
+    p.rect_filled(card, 12.0, Color32::from_rgba_unmultiplied(18, 19, 24, (220.0 * alpha) as u8));
+    p.rect_stroke(card, 12.0, Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.12 * alpha)));
+    p.text(card.min + vec2(12.0, 10.0), Align2::LEFT_TOP, "Stream Info", bold(13.0), Color32::WHITE.gamma_multiply(alpha));
+    for (i, (k, v)) in rows.iter().map(|(k, v)| (*k, v.clone())).chain(extra.into_iter()).enumerate() {
+        let y = card.top() + 12.0 + 21.0 * (i + 1) as f32;
+        p.text(pos2(card.left() + 12.0, y), Align2::LEFT_TOP, k, FontId::proportional(12.5), Color32::WHITE.gamma_multiply(0.65 * alpha));
+        p.text(pos2(card.right() - 12.0, y), Align2::RIGHT_TOP, v, bold(12.5), Color32::WHITE.gamma_multiply(alpha));
+    }
+}
+
+/// Circular translucent icon button for video HUD overlays.
+#[allow(clippy::too_many_arguments)]
+fn hud_icon_button(ui: &mut Ui, p: &egui::Painter, rect: Rect, id: egui::Id, glyph: &str, size: f32, active: bool, danger: bool, alpha: f32, tip: &str) -> egui::Response {
+    let r = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let bg = if danger && r.hovered() {
+        LIVE_RED.gamma_multiply(alpha)
+    } else if active {
+        Color32::from_rgb(0x58, 0x65, 0xf2).gamma_multiply(0.85 * alpha)
+    } else if r.hovered() {
+        Color32::WHITE.gamma_multiply(0.18 * alpha)
+    } else {
+        Color32::from_black_alpha((95.0 * alpha) as u8)
+    };
+    p.circle_filled(rect.center(), rect.width() / 2.0, bg);
+    p.text(rect.center(), Align2::CENTER_CENTER, glyph, icon_font(size), Color32::WHITE.gamma_multiply(if r.hovered() || active { alpha } else { 0.9 * alpha }));
+    r.on_hover_text(tip)
 }
 
 /// The "Screen Share" picker: monitors and windows with thumbnails, quality, audio.
@@ -761,9 +868,9 @@ impl RustCord {
 
     /// The stream on the stage, above a strip of the call's tiles, where the
     /// other streams you watch play in their tiles (see `call_tiles`). In the
-    /// grid view there is no stage. Hovering the stream shows Discord's
-    /// "Stream Info" (codec, resolution, FPS); double-click for full screen.
-    /// Returns the rect left for the tiles.
+    /// grid view there is no stage. Hovering shows smooth auto-fading controls;
+    /// double-click for full screen. Returns the rect left for the tiles
+    /// (`Rect::NOTHING` when the strip is hidden).
     pub fn watching_stage(&mut self, ui: &mut Ui, t: &Theme, area: Rect) -> Rect {
         let ctx = ui.ctx().clone();
         self.refresh_frames(&ctx);
@@ -771,11 +878,33 @@ impl RustCord {
             return area;
         }
         let Some(focused) = self.focused_watch().map(|w| w.streamer) else { return area };
-        let strip = 118.0_f32.min(area.height() * 0.24);
-        let stage = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - strip - 12.0));
+        let (stage, rest) = if self.golive_ui.hide_strip {
+            (area, Rect::NOTHING)
+        } else {
+            let strip = 114.0_f32.min(area.height() * 0.23);
+            (
+                Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - strip - 10.0)),
+                Rect::from_min_max(pos2(area.left(), area.bottom() - strip), area.max),
+            )
+        };
         let cell = self.paint_stream(ui, t, stage, focused, self.watching.len() > 1);
         if cell.double_clicked {
             self.toggle_watch_fullscreen(focused);
+        }
+        if cell.toggle_fullscreen {
+            self.toggle_watch_fullscreen(focused);
+        }
+        if cell.toggle_info {
+            self.golive_ui.show_info = !self.golive_ui.show_info;
+        }
+        if cell.toggle_strip {
+            self.golive_ui.hide_strip = !self.golive_ui.hide_strip;
+        }
+        if cell.toggle_grid {
+            self.focus_stream(None);
+        }
+        if let Some((v, save)) = cell.set_volume {
+            self.set_watch_volume(focused, v, save);
         }
         if cell.close {
             self.stop_watch(focused);
@@ -783,80 +912,182 @@ impl RustCord {
         if let Some(at) = cell.menu_at {
             self.toggle_voice_menu(crate::ui::voice_menu::VoiceMenuKind::Stream(focused), Rect::from_min_size(at, vec2(1.0, 1.0)));
         }
-        Rect::from_min_max(pos2(area.left(), area.bottom() - strip), area.max)
+        rest
     }
 
-    /// One watched stream in `rect`: its picture (or how far it got), Stream Info
-    /// on hover when there's room, and with several streams its name and a
-    /// close button.
-    fn paint_stream(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, streamer: Id, several: bool) -> StreamCell {
+    /// One watched stream in `rect`: modern matte canvas, preview + pulsing avatar
+    /// while connecting, smooth auto-fading gradient scrims and floating glass HUD
+    /// on hover, and toggleable Stream Info card.
+    fn paint_stream(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, streamer: Id, _several: bool) -> StreamCell {
         let ctx = ui.ctx().clone();
         let mut out = StreamCell::default();
-        let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return out };
-        let (connected, size, tex, channel) = (w.connected, w.size, w.frame.clone(), w.channel);
-        let stats = w.handle.as_ref().map(|h| h.stats()).unwrap_or_default();
+        let Some((connected, size, tex, channel, key, volume, fullscreen, stats)) = self
+            .watching
+            .iter()
+            .find(|w| w.streamer == streamer)
+            .map(|w| {
+                (
+                    w.connected,
+                    w.size,
+                    w.frame.clone(),
+                    w.channel,
+                    w.key.clone(),
+                    w.volume,
+                    w.fullscreen,
+                    w.handle.as_ref().map(|h| h.stats()).unwrap_or_default(),
+                )
+            })
+        else {
+            return out;
+        };
+        let preview = if tex.is_none() { self.stream_preview(&key) } else { None };
+        let gid = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+        let user = self.store.users.get(&streamer).cloned();
+        let name = self
+            .store
+            .nick_in(gid, Some(channel), streamer)
+            .or_else(|| user.as_ref().map(|u| u.display_name().to_string()))
+            .unwrap_or_else(|| "Stream".into());
         let resp = ui.interact(rect, egui::Id::new(("watch_video", streamer.0)), Sense::click());
         let hovered = ui.rect_contains_pointer(rect);
+        let show_info = self.golive_ui.show_info;
+        let hide_strip = self.golive_ui.hide_strip;
+        let hud = if crate::ui::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+            f32::from(u8::from(hovered))
+        } else {
+            ctx.animate_bool_with_time(egui::Id::new(("stream_hud", streamer.0)), hovered, 0.16)
+        };
+        let radius = 16.0;
         let p = ui.painter_at(rect.expand(3.0));
-        p.rect_filled(rect, 12.0, Color32::BLACK);
+        let canvas = Color32::from_rgb(13, 14, 18);
+        p.rect_filled(rect, radius, canvas);
         let video = fit(rect, size.0 as f32, size.1 as f32);
-        let small = rect.width() < 320.0;
+        let small = rect.width() < 360.0 || rect.height() < 200.0;
+        let bold = |size: f32| FontId::new(size, egui::FontFamily::Name(crate::style::BOLD.into()));
         match &tex {
             Some(tex) => {
-                // Drawn at its own size when it fits (1:1 pixels are sharpest).
-                egui::Image::new((tex.id(), video.size())).rounding(Rounding::same(8.0)).paint_at(ui, video);
+                egui::Image::new((tex.id(), video.size())).rounding(Rounding::same(if video.size() == rect.size() { radius } else { 10.0 })).paint_at(ui, video);
             }
             None => {
-                let text = if connected { "Waiting for the first frame…" } else { "Connecting to the stream…" };
-                let (icon, font) = if small { (20.0, 12.0) } else { (30.0, 14.0) };
-                p.text(rect.center() - vec2(0.0, icon * 0.5), Align2::CENTER_CENTER, SCREEN, icon_font(icon), t.text_muted);
-                p.text(rect.center() + vec2(0.0, font * 1.6), Align2::CENTER_CENTER, text, FontId::proportional(font), t.text_muted);
+                if let Some(url) = &preview {
+                    crate::ui::paint_cover(ui, rect, url, Rounding::same(radius));
+                    p.rect_filled(rect, radius, Color32::from_rgba_unmultiplied(13, 14, 18, 175));
+                }
+                let av = Rect::from_center_size(rect.center() - vec2(0.0, 22.0), vec2(64.0, 64.0));
+                if !crate::ui::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+                    let phase = (ui.input(|i| i.time) / 1.8).fract() as f32;
+                    p.circle_stroke(av.center(), 34.0 + 18.0 * phase, Stroke::new(2.0_f32, t.accent.gamma_multiply(0.55 * (1.0 - phase))));
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                } else {
+                    p.circle_stroke(av.center(), 36.0, Stroke::new(2.0_f32, t.accent.gamma_multiply(0.45)));
+                }
+                crate::ui::paint_avatar(ui, av, user.as_ref().map(|u| u.avatar_or_default(128)), &name);
+                p.text(av.center() + vec2(0.0, 52.0), Align2::CENTER_CENTER, format!("{name}'s Stream"), bold(if small { 13.5 } else { 16.0 }), Color32::WHITE);
+                let sub = if connected { "Waiting for video…" } else { "Connecting to stream…" };
+                p.text(av.center() + vec2(0.0, 74.0), Align2::CENTER_CENTER, sub, FontId::proportional(if small { 12.0 } else { 13.5 }), Color32::WHITE.gamma_multiply(0.65));
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
-        let bold = |size: f32| FontId::new(size, egui::FontFamily::Name(crate::style::BOLD.into()));
-        // Stream Info, top-left, while the pointer is on it.
-        if hovered && tex.is_some() && !small {
-            let rows = [
-                ("Video Codec:", if stats.codec.is_empty() { "H264".to_string() } else { stats.codec.to_string() }),
-                ("Resolution:", if stats.width > 0 { format!("{} x {}", stats.width, stats.height) } else { format!("{} x {}", size.0, size.1) }),
-                ("FPS:", if stats.fps > 0.0 { format!("{:.0}", stats.fps) } else { "–".into() }),
-            ];
-            let mut extra: Vec<(&str, String)> = Vec::new();
-            if stats.bitrate_kbps > 0 {
-                extra.push(("Bitrate:", format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0)));
+        p.rect_stroke(rect, radius, Stroke::new(1.0_f32, crate::style::rgba(255, 255, 255, 16)));
+
+        // Smooth top & bottom gradient scrims + floating glass controls on hover.
+        if hud > 0.01 && !small {
+            let top_h = 68.0_f32.min(rect.height() * 0.3);
+            let bot_h = 78.0_f32.min(rect.height() * 0.34);
+            paint_scrim(&p, Rect::from_min_size(rect.min, vec2(rect.width(), top_h)), radius, (175.0 * hud) as u8, true);
+            paint_scrim(&p, Rect::from_min_size(pos2(rect.left(), rect.bottom() - bot_h), vec2(rect.width(), bot_h)), radius, (185.0 * hud) as u8, false);
+
+            // Top-left: avatar, name, LIVE pill, quality badge.
+            let cy = rect.top() + 28.0;
+            let mut x = rect.left() + 16.0;
+            let av = Rect::from_center_size(pos2(x + 12.0, cy), vec2(24.0, 24.0));
+            crate::ui::paint_avatar(ui, av, user.as_ref().map(|u| u.avatar_or_default(48)), &name);
+            x = av.right() + 8.0;
+            let ng = p.layout_no_wrap(name.clone(), bold(13.5), Color32::WHITE.gamma_multiply(hud));
+            p.galley(pos2(x, cy - ng.size().y / 2.0), ng.clone(), Color32::WHITE.gamma_multiply(hud));
+            x += ng.size().x + 10.0;
+            let pg = p.layout_no_wrap("LIVE".into(), bold(10.5), Color32::WHITE.gamma_multiply(hud));
+            let live_r = Rect::from_min_size(pos2(x, cy - 9.5), vec2(pg.size().x + 12.0, 19.0));
+            p.rect_filled(live_r, 9.5, LIVE_RED.gamma_multiply(hud));
+            p.galley(live_r.center() - pg.size() / 2.0, pg, Color32::WHITE.gamma_multiply(hud));
+            x = live_r.right() + 6.0;
+            if let Some(q) = RustCord::quality_label(&stats) {
+                let qg = p.layout_no_wrap(q, bold(10.5), Color32::WHITE.gamma_multiply(hud));
+                let qr = Rect::from_min_size(pos2(x, cy - 9.5), vec2(qg.size().x + 14.0, 19.0));
+                p.rect_filled(qr, 9.5, Color32::from_rgba_unmultiplied(18, 19, 24, (190.0 * hud) as u8));
+                p.rect_stroke(qr, 9.5, Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.14 * hud)));
+                p.galley(qr.center() - qg.size() / 2.0, qg, Color32::WHITE.gamma_multiply(hud));
             }
-            if !stats.engine.is_empty() {
-                extra.push(("Decoder:", stats.engine.to_string()));
+
+            // Top-right: Stream Info, Hide/Show Strip, Stop Watching.
+            let mut rx = rect.right() - 14.0;
+            let close_r = Rect::from_center_size(pos2(rx - 15.0, cy), vec2(30.0, 30.0));
+            out.close |= hud_icon_button(ui, &p, close_r, egui::Id::new(("watch_close", streamer.0)), crate::style::icon::CLOSE, 12.0, false, true, hud, "Stop Watching").clicked();
+            rx = close_r.left() - 6.0;
+            if !self.golive_ui.stream_grid {
+                let strip_r = Rect::from_center_size(pos2(rx - 15.0, cy), vec2(30.0, 30.0));
+                let strip_tip = if hide_strip { "Show Participants" } else { "Hide Participants" };
+                out.toggle_strip |= hud_icon_button(ui, &p, strip_r, egui::Id::new(("watch_strip", streamer.0)), crate::style::icon::PEOPLE, 14.0, hide_strip, false, hud, strip_tip).clicked();
+                rx = strip_r.left() - 6.0;
             }
-            let lines = 1 + rows.len() + extra.len();
-            let card = Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(210.0, 12.0 + 19.0 * lines as f32));
-            p.rect_filled(card, 8.0, Color32::from_black_alpha(185));
-            p.text(card.min + vec2(10.0, 8.0), Align2::LEFT_TOP, "Stream Info", bold(13.0), Color32::WHITE);
-            for (i, (k, v)) in rows.iter().map(|(k, v)| (*k, v.clone())).chain(extra.into_iter()).enumerate() {
-                let y = card.top() + 8.0 + 19.0 * (i + 1) as f32;
-                p.text(pos2(card.left() + 10.0, y), Align2::LEFT_TOP, k, FontId::proportional(12.5), crate::style::rgba(255, 255, 255, 200));
-                p.text(pos2(card.right() - 10.0, y), Align2::RIGHT_TOP, v, bold(13.0), Color32::WHITE);
+            let info_r = Rect::from_center_size(pos2(rx - 15.0, cy), vec2(30.0, 30.0));
+            out.toggle_info |= hud_icon_button(ui, &p, info_r, egui::Id::new(("watch_info", streamer.0)), crate::style::icon::CIRCLE_INFO, 15.0, show_info, false, hud, "Stream Info").clicked();
+
+            // Bottom floating glass control pill.
+            let pill_w = 342.0_f32.min(rect.width() - 32.0);
+            let pill_h = 44.0;
+            let pill = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 32.0), vec2(pill_w, pill_h));
+            p.rect_filled(pill, 22.0, Color32::from_rgba_unmultiplied(18, 19, 24, (220.0 * hud) as u8));
+            p.rect_stroke(pill, 22.0, Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.14 * hud)));
+
+            let pcy = pill.center().y;
+            let mute_r = Rect::from_center_size(pos2(pill.left() + 24.0, pcy), vec2(32.0, 32.0));
+            let muted = volume <= 0.001;
+            let mute_glyph = if muted { crate::style::icon::MUTE } else { crate::style::icon::SPEAK };
+            if hud_icon_button(ui, &p, mute_r, egui::Id::new(("watch_mute", streamer.0)), mute_glyph, 15.0, false, false, hud, if muted { "Unmute Stream" } else { "Mute Stream" }).clicked() {
+                out.set_volume = Some((if muted { 1.0 } else { 0.0 }, true));
             }
-            // Keep the numbers fresh while it's shown.
-            ctx.request_repaint_after(Duration::from_millis(500));
+            let track_w = (pill.width() - 230.0).clamp(52.0, 96.0);
+            let track = Rect::from_center_size(pos2(mute_r.right() + 6.0 + track_w / 2.0, pcy), vec2(track_w, 4.0));
+            let tr = ui.interact(track.expand2(vec2(6.0, 12.0)), egui::Id::new(("watch_vol_track", streamer.0)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+            let mut v = volume;
+            if let Some(pos) = tr.interact_pointer_pos().filter(|_| tr.dragged() || tr.clicked()) {
+                v = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * 2.0;
+                out.set_volume = Some((v, tr.drag_stopped() || tr.clicked()));
+            }
+            p.rect_filled(track, 2.0, Color32::WHITE.gamma_multiply(0.22 * hud));
+            let fill_w = (track.width() * (v / 2.0)).clamp(0.0, track.width());
+            p.rect_filled(Rect::from_min_size(track.min, vec2(fill_w, track.height())), 2.0, Color32::from_rgb(0x58, 0x65, 0xf2).gamma_multiply(hud));
+            p.circle_filled(pos2(track.left() + fill_w, pcy), if tr.hovered() || tr.dragged() { 6.5 } else { 5.0 }, Color32::WHITE.gamma_multiply(hud));
+            p.text(pos2(track.right() + 10.0, pcy), Align2::LEFT_CENTER, format!("{:.0}%", v * 100.0), FontId::proportional(11.5), Color32::WHITE.gamma_multiply(0.8 * hud));
+
+            let mut bx = pill.right() - 24.0;
+            let stop_r = Rect::from_center_size(pos2(bx, pcy), vec2(32.0, 32.0));
+            out.close |= hud_icon_button(ui, &p, stop_r, egui::Id::new(("watch_pill_stop", streamer.0)), crate::style::icon::CLOSE, 12.0, false, true, hud, "Stop Watching").clicked();
+            bx -= 38.0;
+            let more_r = Rect::from_center_size(pos2(bx, pcy), vec2(32.0, 32.0));
+            if hud_icon_button(ui, &p, more_r, egui::Id::new(("watch_pill_more", streamer.0)), crate::style::icon::MORE, 15.0, false, false, hud, "Stream Options").clicked() {
+                out.menu_at = Some(more_r.left_top());
+            }
+            bx -= 38.0;
+            let fs_r = Rect::from_center_size(pos2(bx, pcy), vec2(32.0, 32.0));
+            let fs_glyph = if fullscreen { EXIT_FULLSCREEN } else { FULLSCREEN };
+            out.toggle_fullscreen |= hud_icon_button(ui, &p, fs_r, egui::Id::new(("watch_pill_fs", streamer.0)), fs_glyph, 14.0, fullscreen, false, hud, if fullscreen { "Exit Full Screen" } else { "Full Screen" }).clicked();
+            bx -= 38.0;
+            if !self.golive_ui.stream_grid {
+                let grid_r = Rect::from_center_size(pos2(bx, pcy), vec2(32.0, 32.0));
+                if hud_icon_button(ui, &p, grid_r, egui::Id::new(("watch_pill_grid", streamer.0)), "", 14.0, false, false, hud, "Grid View").clicked() {
+                    out.toggle_grid = true;
+                }
+                let grid_icon = crate::ui::add_server::tinted_svg("grid-square", include_bytes!("../assets/call/grid-square.svg"), Color32::WHITE.gamma_multiply(hud));
+                egui::Image::new(grid_icon).fit_to_exact_size(vec2(15.0, 15.0)).paint_at(ui, Rect::from_center_size(grid_r.center(), vec2(15.0, 15.0)));
+            }
         }
-        if several {
-            // Whose stream it is, bottom-left.
-            let gid = self.store.channels.get(&channel).and_then(|c| c.guild_id);
-            let name = self.store.nick_in(gid, Some(channel), streamer).or_else(|| self.store.users.get(&streamer).map(|u| u.display_name().to_string())).unwrap_or_default();
-            let g = p.layout_no_wrap(name, bold(12.5), Color32::WHITE);
-            let label = Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - 22.0), vec2(g.size().x + 16.0, 22.0));
-            p.rect_filled(label, 6.0, Color32::from_black_alpha(170));
-            p.galley(pos2(label.left() + 8.0, label.center().y - g.size().y / 2.0), g, Color32::WHITE);
-            // Stop watching this one, top-right, while the pointer is on it.
-            if hovered {
-                let b = Rect::from_min_size(pos2(rect.right() - 8.0 - 28.0, rect.top() + 8.0), vec2(28.0, 28.0));
-                let r = ui.interact(b, egui::Id::new(("watch_close", streamer.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                p.rect_filled(b, 8.0, if r.hovered() { LIVE_RED } else { Color32::from_black_alpha(170) });
-                p.text(b.center(), Align2::CENTER_CENTER, crate::style::icon::CLOSE, icon_font(12.0), Color32::WHITE);
-                out.close = r.on_hover_text("Stop Watching").clicked();
-            }
+
+        // Toggleable Stream Info glass card (stays open even when mouse moves away until toggled off).
+        if show_info && tex.is_some() && !small {
+            paint_stream_info_card(&p, pos2(rect.right() - 14.0, rect.top() + 50.0), true, &stats, size, 1.0);
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
         // Double-click the picture: full screen, like Discord. Right-click: the stream's menu.
         out.double_clicked = resp.double_clicked();
@@ -909,37 +1140,148 @@ impl RustCord {
         self.watching.iter().any(|w| w.streamer == streamer && w.fullscreen)
     }
 
-    /// Full screen: the picture over everything, Esc (or double-click) to leave.
+    /// Full screen: the picture over everything with auto-hiding top & bottom
+    /// translucent HUD bars (fade out after 2.5 s of pointer stillness).
     pub fn watching_fullscreen_ui(&mut self, ctx: &egui::Context) {
-        let Some(w) = self.watching.iter().find(|w| w.fullscreen) else { return };
-        let streamer = w.streamer;
+        let Some((streamer, tex, size, channel, volume, stats)) = self
+            .watching
+            .iter()
+            .find(|w| w.fullscreen)
+            .map(|w| (w.streamer, w.frame.clone(), w.size, w.channel, w.volume, w.handle.as_ref().map(|h| h.stats()).unwrap_or_default()))
+        else {
+            return;
+        };
         self.refresh_frames(ctx);
-        let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return };
-        let (tex, size) = (w.frame.clone(), w.size);
         let screen = ctx.screen_rect();
-        // Esc closes an open menu first.
+        let gid = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+        let user = self.store.users.get(&streamer).cloned();
+        let name = self
+            .store
+            .nick_in(gid, Some(channel), streamer)
+            .or_else(|| user.as_ref().map(|u| u.display_name().to_string()))
+            .unwrap_or_else(|| "Stream".into());
+        // Track pointer movement so the HUD auto-hides after 2.5 s of stillness.
+        let now = ctx.input(|i| i.time);
+        let ptr_id = egui::Id::new("watch_fs_last_move");
+        let last_pos_id = egui::Id::new("watch_fs_last_pos");
+        let cur_pos = ctx.input(|i| i.pointer.hover_pos());
+        let prev_pos = ctx.data(|d| d.get_temp::<Option<egui::Pos2>>(last_pos_id)).flatten();
+        let moved = cur_pos.is_some() && cur_pos != prev_pos;
+        if moved {
+            ctx.data_mut(|d| {
+                d.insert_temp(ptr_id, now);
+                d.insert_temp(last_pos_id, cur_pos);
+            });
+        }
+        let last_move = ctx.data(|d| d.get_temp::<f64>(ptr_id)).unwrap_or(now);
+        let active_hud = (now - last_move) < 2.5 || self.golive_ui.show_info;
+        if (now - last_move) < 2.6 && !self.golive_ui.show_info {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        let hud = if crate::ui::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+            f32::from(u8::from(active_hud))
+        } else {
+            ctx.animate_bool_with_time(egui::Id::new("watch_fs_hud"), active_hud, 0.2)
+        };
+        let show_info = self.golive_ui.show_info;
         let menu_open = self.voice_menu_open(crate::ui::voice_menu::VoiceMenuKind::Stream(streamer));
         let mut leave = !menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut stop_watch = false;
+        let mut toggle_info = false;
+        let mut set_volume: Option<(f32, bool)> = None;
         let mut menu_at = None;
+        let bold = |size: f32| FontId::new(size, egui::FontFamily::Name(crate::style::BOLD.into()));
         egui::Area::new(egui::Id::new("watch_fullscreen")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+            let p = ui.painter_at(r);
+            p.rect_filled(r, 0.0, Color32::from_rgb(8, 9, 12));
             if let Some(tex) = &tex {
                 let video = fit(r, size.0 as f32, size.1 as f32);
                 egui::Image::new((tex.id(), video.size())).paint_at(ui, video);
             }
-            if ui.rect_contains_pointer(r) {
-                ui.painter().text(pos2(r.right() - 20.0, r.top() + 20.0), Align2::RIGHT_TOP, "Esc to exit full screen", FontId::proportional(13.0), crate::style::rgba(255, 255, 255, 140));
+            if hud > 0.01 {
+                paint_scrim(&p, Rect::from_min_size(r.min, vec2(r.width(), 80.0)), 0.0, (190.0 * hud) as u8, true);
+                paint_scrim(&p, Rect::from_min_size(pos2(r.left(), r.bottom() - 96.0), vec2(r.width(), 96.0)), 0.0, (195.0 * hud) as u8, false);
+                // Top bar.
+                let cy = r.top() + 34.0;
+                let mut x = r.left() + 24.0;
+                let av = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 28.0));
+                crate::ui::paint_avatar(ui, av, user.as_ref().map(|u| u.avatar_or_default(64)), &name);
+                x = av.right() + 10.0;
+                let ng = p.layout_no_wrap(name.clone(), bold(15.0), Color32::WHITE.gamma_multiply(hud));
+                p.galley(pos2(x, cy - ng.size().y / 2.0), ng.clone(), Color32::WHITE.gamma_multiply(hud));
+                x += ng.size().x + 12.0;
+                let pg = p.layout_no_wrap("LIVE".into(), bold(11.0), Color32::WHITE.gamma_multiply(hud));
+                let live_r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(pg.size().x + 14.0, 20.0));
+                p.rect_filled(live_r, 10.0, LIVE_RED.gamma_multiply(hud));
+                p.galley(live_r.center() - pg.size() / 2.0, pg, Color32::WHITE.gamma_multiply(hud));
+                x = live_r.right() + 8.0;
+                if let Some(q) = RustCord::quality_label(&stats) {
+                    let qg = p.layout_no_wrap(q, bold(11.0), Color32::WHITE.gamma_multiply(hud));
+                    let qr = Rect::from_min_size(pos2(x, cy - 10.0), vec2(qg.size().x + 16.0, 20.0));
+                    p.rect_filled(qr, 10.0, Color32::from_rgba_unmultiplied(18, 19, 24, (200.0 * hud) as u8));
+                    p.rect_stroke(qr, 10.0, Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.15 * hud)));
+                    p.galley(qr.center() - qg.size() / 2.0, qg, Color32::WHITE.gamma_multiply(hud));
+                }
+                let esc_g = p.layout_no_wrap("Esc to exit".into(), FontId::proportional(12.0), Color32::WHITE.gamma_multiply(0.8 * hud));
+                let esc_r = Rect::from_min_size(pos2(r.right() - 24.0 - esc_g.size().x - 18.0, cy - 13.0), vec2(esc_g.size().x + 18.0, 26.0));
+                p.rect_filled(esc_r, 13.0, Color32::from_black_alpha((110.0 * hud) as u8));
+                p.rect_stroke(esc_r, 13.0, Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.14 * hud)));
+                p.galley(esc_r.center() - esc_g.size() / 2.0, esc_g, Color32::WHITE.gamma_multiply(0.85 * hud));
+                let info_r = Rect::from_center_size(pos2(esc_r.left() - 26.0, cy), vec2(32.0, 32.0));
+                toggle_info |= hud_icon_button(ui, &p, info_r, egui::Id::new("watch_fs_info"), crate::style::icon::CIRCLE_INFO, 15.0, show_info, false, hud, "Stream Info").clicked();
+
+                // Bottom floating glass pill.
+                let pill = Rect::from_center_size(pos2(r.center().x, r.bottom() - 40.0), vec2(340.0, 48.0));
+                p.rect_filled(pill, 24.0, Color32::from_rgba_unmultiplied(18, 19, 24, (225.0 * hud) as u8));
+                p.rect_stroke(pill, 24.0, Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.14 * hud)));
+                let pcy = pill.center().y;
+                let mute_r = Rect::from_center_size(pos2(pill.left() + 26.0, pcy), vec2(34.0, 34.0));
+                let muted = volume <= 0.001;
+                let mute_glyph = if muted { crate::style::icon::MUTE } else { crate::style::icon::SPEAK };
+                if hud_icon_button(ui, &p, mute_r, egui::Id::new("watch_fs_mute"), mute_glyph, 16.0, false, false, hud, if muted { "Unmute Stream" } else { "Mute Stream" }).clicked() {
+                    set_volume = Some((if muted { 1.0 } else { 0.0 }, true));
+                }
+                let track = Rect::from_center_size(pos2(mute_r.right() + 58.0, pcy), vec2(104.0, 4.0));
+                let tr = ui.interact(track.expand2(vec2(6.0, 12.0)), egui::Id::new("watch_fs_vol"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+                let mut v = volume;
+                if let Some(pos) = tr.interact_pointer_pos().filter(|_| tr.dragged() || tr.clicked()) {
+                    v = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * 2.0;
+                    set_volume = Some((v, tr.drag_stopped() || tr.clicked()));
+                }
+                p.rect_filled(track, 2.0, Color32::WHITE.gamma_multiply(0.22 * hud));
+                let fill_w = (track.width() * (v / 2.0)).clamp(0.0, track.width());
+                p.rect_filled(Rect::from_min_size(track.min, vec2(fill_w, track.height())), 2.0, Color32::from_rgb(0x58, 0x65, 0xf2).gamma_multiply(hud));
+                p.circle_filled(pos2(track.left() + fill_w, pcy), if tr.hovered() || tr.dragged() { 6.5 } else { 5.0 }, Color32::WHITE.gamma_multiply(hud));
+                p.text(pos2(track.right() + 10.0, pcy), Align2::LEFT_CENTER, format!("{:.0}%", v * 100.0), FontId::proportional(12.0), Color32::WHITE.gamma_multiply(0.8 * hud));
+
+                let stop_r = Rect::from_center_size(pos2(pill.right() - 26.0, pcy), vec2(34.0, 34.0));
+                stop_watch |= hud_icon_button(ui, &p, stop_r, egui::Id::new("watch_fs_stop"), crate::style::icon::CLOSE, 13.0, false, true, hud, "Stop Watching").clicked();
+                let fs_r = Rect::from_center_size(pos2(stop_r.left() - 24.0, pcy), vec2(34.0, 34.0));
+                leave |= hud_icon_button(ui, &p, fs_r, egui::Id::new("watch_fs_exit"), EXIT_FULLSCREEN, 15.0, false, false, hud, "Exit Full Screen").clicked();
+            }
+            if show_info && tex.is_some() {
+                paint_stream_info_card(&p, pos2(r.right() - 24.0, r.top() + 62.0), true, &stats, size, 1.0);
+                ctx.request_repaint_after(Duration::from_millis(500));
             }
             leave |= resp.double_clicked();
             if resp.secondary_clicked() {
                 menu_at = resp.interact_pointer_pos();
             }
         });
+        if toggle_info {
+            self.golive_ui.show_info = !self.golive_ui.show_info;
+        }
+        if let Some((v, save)) = set_volume {
+            self.set_watch_volume(streamer, v, save);
+        }
         if let Some(at) = menu_at {
             self.toggle_voice_menu(crate::ui::voice_menu::VoiceMenuKind::Stream(streamer), Rect::from_min_size(at, vec2(1.0, 1.0)));
         }
-        if leave {
+        if stop_watch {
+            self.stop_watch(streamer);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        } else if leave {
             for w in self.watching.iter_mut() {
                 w.fullscreen = false;
             }

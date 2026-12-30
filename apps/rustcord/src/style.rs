@@ -785,7 +785,7 @@ fn use_system_text_antialiasing() {
     };
     let mode = from_env.unwrap_or_else(system_text_antialiasing);
     log::info!("fonts: {} antialiasing", ["grayscale", "LCD (RGB)", "LCD (BGR)"][mode as usize]);
-    eframe::egui_glow::painter::TEXT_LCD.store(mode, std::sync::atomic::Ordering::Relaxed);
+    eframe::egui_wgpu::TEXT_LCD.store(mode, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 0: grayscale, 1: ClearType on an RGB screen, 2: on a BGR screen.

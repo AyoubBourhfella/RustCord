@@ -468,8 +468,8 @@ mod win {
     static ORIG_MAIN_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
     unsafe extern "system" fn main_window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        // Never let GDI erase the background over the OpenGL swapchain surface;
-        // doing so causes whole-window flashes on WGL/DWM during redraws or mouse moves.
+        // Never let GDI erase the background over the GPU/DXGI swapchain surface;
+        // doing so causes whole-window flashes on DWM during redraws or mouse moves.
         if msg == WM_ERASEBKGND {
             return 1;
         }

@@ -917,18 +917,41 @@ impl Http {
     /// GIF search / trending, as MP4 clips (`src` and `preview`): Discord's own
     /// picker asks for video too (webm). A clip is a fraction of the GIF
     /// file's size, and Windows decodes it on the GPU.
+    ///
+    /// Tries Klipy first (Discord's replacement after Tenor's public API shut
+    /// down), then Discord's default provider, then Tenor as a last fallback.
     pub async fn gifs(&self, query: Option<&str>) -> Result<Vec<Gif>> {
-        let path = match query {
-            Some(q) => format!("/gifs/search?q={}&media_format=mp4&provider=tenor&locale=en-US", url_encode(q)),
-            None => "/gifs/trending-gifs?media_format=mp4&provider=tenor&locale=en-US".to_string(),
-        };
-        let v = self.request(Method::GET, &path, None).await?;
-        Ok(v.as_array()
+        let paths: Vec<String> = ["&provider=klipy", "", "&provider=tenor"]
             .into_iter()
-            .flatten()
-            .filter_map(|g| serde_json::from_value::<Gif>(g.clone()).ok())
-            .filter(|g| !g.url.is_empty() && !g.src.is_empty())
-            .collect())
+            .map(|provider| match query {
+                Some(q) => format!("/gifs/search?q={}&media_format=mp4{provider}&locale=en-US", url_encode(q)),
+                None => format!("/gifs/trending-gifs?media_format=mp4{provider}&locale=en-US"),
+            })
+            .collect();
+        let mut last_err = None;
+        for path in paths {
+            match self.request(Method::GET, &path, None).await {
+                Ok(v) => {
+                    let list: Vec<Gif> = v
+                        .as_array()
+                        .or_else(|| v["gifs"].as_array())
+                        .or_else(|| v["results"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|g| serde_json::from_value::<Gif>(g.clone()).ok())
+                        .filter(|g| !g.url.is_empty() && !g.src.is_empty())
+                        .collect();
+                    if !list.is_empty() {
+                        return Ok(list);
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        match last_err {
+            Some(e) => Err(e),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Message search in a server (or a DM channel). Returns (total, hits).

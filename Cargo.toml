@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/discord", "crates/rencord", "crates/voice", "apps/rustcord", "apps/setup"]
 
 [workspace.package]
-version = "2.1.1"
+version = "2.2.0"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 
@@ -21,8 +21,8 @@ strip = true
 [patch.crates-io]
 davey = { path = "crates/voice/vendor/davey" }
 hpke-rs = { path = "crates/voice/vendor/hpke-rs" }
-# egui_glow 0.29.1 with text shaded like Chrome's (see crates/vendor/egui_glow/src/painter.rs).
-egui_glow = { path = "crates/vendor/egui_glow" }
+# egui-wgpu 0.29.1 with text shaded like Chrome's and mipmaps (see crates/vendor/egui-wgpu/src/renderer.rs).
+egui-wgpu = { path = "crates/vendor/egui-wgpu" }
 # egui-winit 0.29.1 that keeps text typed with AltGr as Ctrl + Alt on Windows
 # (see on_keyboard_input in crates/vendor/egui-winit/src/lib.rs).
 egui-winit = { path = "crates/vendor/egui-winit" }

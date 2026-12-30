@@ -115,7 +115,7 @@ fn gradient_rrect(p: &egui::Painter, rect: Rect, r: f32, top: Color32, bottom: C
 /// A rounded button face: fill, hover state and an icon. Returns the response.
 fn round_button(ui: &mut Ui, rect: Rect, id: egui::Id, fill: Color32, hover: Color32, glyph: &str, size: f32, color: Color32, tip: &str) -> egui::Response {
     let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    ui.painter().rect_filled(rect, 12.0, if resp.hovered() { hover } else { fill });
+    ui.painter().rect_filled(rect, 26.0, if resp.hovered() { hover } else { fill });
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, icon_font(size), color);
     resp.on_hover_text(tip)
 }
@@ -191,7 +191,9 @@ impl RustCord {
         let body = Rect::from_min_max(pos2(full.left() + 16.0, header.bottom() + 16.0), pos2(main_right - 16.0, full.bottom() - bar_h.max(16.0)));
         if in_call {
             let tiles_area = if watching.is_some() { self.watching_stage(ui, &t, body) } else { body };
-            invite |= self.call_tiles(ui, &t, tiles_area, channel, gid, can_invite && watching.is_none());
+            if tiles_area.height() > 1.0 && tiles_area.width() > 1.0 {
+                invite |= self.call_tiles(ui, &t, tiles_area, channel, gid, can_invite && watching.is_none());
+            }
             self.call_controls(ui, &t, Rect::from_min_max(pos2(full.left(), full.bottom() - bar_h), pos2(main_right, full.bottom())), can_invite);
         } else {
             self.call_lobby(ui, &t, body, channel, &name);
@@ -491,7 +493,8 @@ impl RustCord {
         }
     }
 
-    /// Discord's control bar: [mic | chevron] · [share screen, soundboard, …] ·
+    /// Discord's control bar: sleek pill-shaped floating groups for
+    /// [mic | chevron] · [camera, share screen, soundboard, more] ·
     /// hang up, centred; Invite on the left; stream volume and full screen on
     /// the right while you watch a stream.
     fn call_controls(&mut self, ui: &mut Ui, t: &Theme, bar: Rect, can_invite: bool) {
@@ -499,35 +502,36 @@ impl RustCord {
         self.voice_ui.menu_drawn = ui.ctx().cumulative_pass_nr();
         let muted = self.self_mute || self.self_deaf;
         let cy = bar.center().y;
-        let (btn, gap, pad) = (40.0, 8.0, 4.0);
-        let group1_w = btn + 1.0 + 20.0 + pad * 2.0;
+        let (btn, gap, pad) = (40.0, 6.0, 6.0);
+        let group1_w = btn + 1.0 + 22.0 + pad * 2.0;
         let group2_w = btn * 4.0 + gap * 3.0 + pad * 2.0;
-        let hang_w = 66.0;
-        let total = group1_w + 12.0 + group2_w + 12.0 + hang_w;
+        let hang_w = 64.0;
+        let total = group1_w + 10.0 + group2_w + 10.0 + hang_w;
         let mut x = bar.center().x - total / 2.0;
-        let group_bg = Color32::from_black_alpha(150);
+        let group_bg = t.bg_floating.gamma_multiply(0.94);
         let group = |ui: &mut Ui, r: Rect| {
-            ui.painter().rect_filled(r, 12.0, group_bg);
-            ui.painter().rect_stroke(r, 12.0, Stroke::new(1.0_f32, overlay(0.16)));
+            ui.painter().rect_filled(r.translate(vec2(0.0, 3.0)), 26.0, Color32::from_black_alpha(65));
+            ui.painter().rect_filled(r, 26.0, group_bg);
+            ui.painter().rect_stroke(r, 26.0, Stroke::new(1.0_f32, rgba(255, 255, 255, 18)));
         };
         // Mic and its options chevron.
-        let g1 = Rect::from_min_size(pos2(x, cy - 25.0), vec2(group1_w, 50.0));
+        let g1 = Rect::from_min_size(pos2(x, cy - 26.0), vec2(group1_w, 52.0));
         group(ui, g1);
         let mic = Rect::from_min_size(pos2(g1.left() + pad, cy - 20.0), vec2(btn, btn));
-        let nub = Rect::from_min_size(pos2(mic.right() + 1.0, cy - 20.0), vec2(20.0, btn));
+        let nub = Rect::from_min_size(pos2(mic.right() + 1.0, cy - 20.0), vec2(22.0, btn));
         let mr = ui.interact(mic, egui::Id::new("call_mic"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let nr = ui.interact(nub, egui::Id::new("call_mic_more"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let open = self.voice_menu_open(VoiceMenuKind::CallMic);
         let fill = |hovered: bool| match (muted, hovered) {
-            (true, false) => rgba(210, 45, 57, 31),
-            (true, true) => rgba(210, 45, 57, 56),
-            (false, true) => overlay(0.16),
+            (true, false) => rgba(210, 45, 57, 38),
+            (true, true) => rgba(210, 45, 57, 68),
+            (false, true) => overlay(0.18),
             (false, false) => Color32::TRANSPARENT,
         };
-        ui.painter().rect_filled(mic, left_half(8.0), fill(mr.hovered()));
-        ui.painter().rect_filled(nub, right_half(8.0), fill(nr.hovered() || open));
+        ui.painter().rect_filled(mic, left_half(20.0), fill(mr.hovered()));
+        ui.painter().rect_filled(nub, right_half(20.0), fill(nr.hovered() || open));
         let color = if muted { MUTED_RED } else { Color32::WHITE };
-        ui.painter().text(mic.center(), Align2::CENTER_CENTER, if muted { MIC_OFF } else { icon::MIC }, icon_font(20.0), color);
+        ui.painter().text(mic.center(), Align2::CENTER_CENTER, if muted { MIC_OFF } else { icon::MIC }, icon_font(19.0), color);
         ui.painter().text(nub.center(), Align2::CENTER_CENTER, chevron(open), icon_font(10.0), color);
         if mr.on_hover_text(if muted { "Unmute" } else { "Mute" }).clicked() {
             self.toggle_self_mute();
@@ -538,10 +542,10 @@ impl RustCord {
         if nr.clicked() {
             self.toggle_voice_menu(VoiceMenuKind::CallMic, group_rect);
         }
-        x = g1.right() + 12.0;
+        x = g1.right() + 10.0;
 
-        // Share screen, soundboard, more.
-        let g2 = Rect::from_min_size(pos2(x, cy - 25.0), vec2(group2_w, 50.0));
+        // Camera, share screen, soundboard, more.
+        let g2 = Rect::from_min_size(pos2(x, cy - 26.0), vec2(group2_w, 52.0));
         group(ui, g2);
         let slot = |i: usize| Rect::from_min_size(pos2(g2.left() + pad + i as f32 * (btn + gap), cy - 20.0), vec2(btn, btn));
         // Camera.
@@ -552,7 +556,7 @@ impl RustCord {
         } else if self.camera.pending {
             (overlay(0.2), overlay(0.2), "Starting your camera…")
         } else {
-            (Color32::TRANSPARENT, overlay(0.16), if connected { "Turn On Camera" } else { "Turn On Camera (once you're connected)" })
+            (Color32::TRANSPARENT, overlay(0.18), if connected { "Turn On Camera" } else { "Turn On Camera (once you're connected)" })
         };
         let cr = square_button(ui, slot(0), egui::Id::new("call_camera"), fill, hover, crate::camera::CAMERA, if connected { Color32::WHITE } else { t.text_muted }, tip);
         if cr.clicked() && connected {
@@ -563,7 +567,7 @@ impl RustCord {
         let (fill, hover, tip) = if live {
             (crate::golive::LIVE_RED, crate::golive::LIVE_RED.lerp_to_gamma(Color32::BLACK, 0.15), "Change Stream Source / Quality · Right-click: Stop Streaming")
         } else {
-            (Color32::TRANSPARENT, overlay(0.16), if can_share { "Share Your Screen" } else { "Share Your Screen (once you're connected)" })
+            (Color32::TRANSPARENT, overlay(0.18), if can_share { "Share Your Screen" } else { "Share Your Screen (once you're connected)" })
         };
         let sr = square_button(ui, slot(1), egui::Id::new("call_share"), fill, hover, crate::golive::SCREEN, if can_share { Color32::WHITE } else { t.text_muted }, tip);
         if sr.secondary_clicked() && live {
@@ -573,23 +577,23 @@ impl RustCord {
         }
         let sb_open = self.soundboard_open();
         let sb = slot(2);
-        let br = square_button(ui, sb, egui::Id::new("call_soundboard"), if sb_open { overlay(0.2) } else { Color32::TRANSPARENT }, overlay(0.16), crate::ui::soundboard::SOUNDBOARD, Color32::WHITE, "Open Soundboard");
+        let br = square_button(ui, sb, egui::Id::new("call_soundboard"), if sb_open { overlay(0.2) } else { Color32::TRANSPARENT }, overlay(0.18), crate::ui::soundboard::SOUNDBOARD, Color32::WHITE, "Open Soundboard");
         self.soundboard_anchor(sb);
         if br.clicked() {
             self.toggle_soundboard(sb);
         }
         let more = slot(3);
         let more_open = self.voice_menu_open(VoiceMenuKind::CallMore);
-        let mo = square_button(ui, more, egui::Id::new("call_more"), if more_open { overlay(0.2) } else { Color32::TRANSPARENT }, overlay(0.16), icon::MORE, Color32::WHITE, "More Options");
+        let mo = square_button(ui, more, egui::Id::new("call_more"), if more_open { overlay(0.2) } else { Color32::TRANSPARENT }, overlay(0.18), icon::MORE, Color32::WHITE, "More Options");
         self.voice_menu_anchor(VoiceMenuKind::CallMore, more);
         if mo.clicked() {
             self.toggle_voice_menu(VoiceMenuKind::CallMore, more);
         }
-        x = g2.right() + 12.0;
+        x = g2.right() + 10.0;
 
         // Hang up (or, while watching a stream, stop watching).
-        let end = Rect::from_min_size(pos2(x, cy - 25.0), vec2(hang_w, 50.0));
-        let red = Color32::from_rgb(210, 45, 57);
+        let end = Rect::from_min_size(pos2(x, cy - 26.0), vec2(hang_w, 52.0));
+        let red = Color32::from_rgb(218, 55, 60);
         // The focused stream gets the bar's volume and full screen.
         let focused = self.focused_watch().map(|w| (w.streamer, w.volume, w.fullscreen));
         if focused.is_some() {
@@ -670,12 +674,12 @@ impl RustCord {
     }
 }
 
-/// A 40 px call-bar button (Discord's rounded square). Returns the response.
+/// A 40 px call-bar button (sleek circular pill). Returns the response.
 #[allow(clippy::too_many_arguments)]
 fn square_button(ui: &mut Ui, rect: Rect, id: egui::Id, fill: Color32, hover: Color32, glyph: &str, color: Color32, tip: &str) -> egui::Response {
     let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    ui.painter().rect_filled(rect, 8.0, if resp.hovered() { hover } else { fill });
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, icon_font(20.0), color);
+    ui.painter().rect_filled(rect, 20.0, if resp.hovered() { hover } else { fill });
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, icon_font(19.0), color);
     resp.on_hover_text(tip)
 }
 
@@ -717,15 +721,16 @@ fn paint_tile(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Response
 
 fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Response {
     let resp = ui.interact(rect, egui::Id::new(("call_tile", tile.id.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    let r = 14.0;
+    let r = 16.0;
     let p = ui.painter_at(rect.expand(2.0));
-    gradient_rrect(&p, rect, r, tile.color.lerp_to_gamma(Color32::BLACK, 0.32), tile.color.lerp_to_gamma(Color32::BLACK, 0.62));
+    let base = tile.color.lerp_to_gamma(t.bg_secondary, 0.72);
+    gradient_rrect(&p, rect, r, base.lerp_to_gamma(Color32::WHITE, 0.03), base.lerp_to_gamma(Color32::BLACK, 0.05));
     if let Some(url) = &tile.stream_preview {
         paint_cover(ui, rect, url, Rounding::same(r));
-        p.rect_filled(rect, r, Color32::from_black_alpha(95));
+        p.rect_filled(rect, r, Color32::from_rgba_unmultiplied(13, 14, 18, 105));
     } else if let Some(url) = &tile.banner {
         paint_cover(ui, rect, url, Rounding::same(r));
-        p.rect_filled(rect, r, Color32::from_black_alpha(120));
+        p.rect_filled(rect, r, Color32::from_rgba_unmultiplied(13, 14, 18, 130));
     }
     if resp.hovered() {
         p.rect_filled(rect, r, rgba(255, 255, 255, 10));
@@ -763,21 +768,26 @@ fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Res
         p.rect_filled(rect, r, Color32::BLACK);
         egui::Image::new((tex.id(), pic.size())).rounding(Rounding::same(r)).paint_at(ui, pic);
     }
-    p.rect_stroke(rect, r, Stroke::new(1.0_f32, rgba(255, 255, 255, 16)));
+    p.rect_stroke(rect, r, Stroke::new(1.0_f32, rgba(255, 255, 255, 12)));
     if s > 0.0 {
         p.rect_stroke(rect.shrink(1.0), r - 1.0, Stroke::new(2.0_f32, VOICE_GREEN.gamma_multiply(s)));
     }
     if tile.streaming {
         crate::golive::paint_live(&p, pos2(rect.left() + 12.0, rect.top() + 20.0), 11.0);
-        // Someone else's stream: always show "Watch Stream" on full tiles, and on hover in compact strips.
+        // Someone else's stream: sleek pill button on full tiles, compact pill on hover in strips.
         if !tile.me && (rect.height() >= 130.0 || resp.hovered()) {
             let compact = rect.height() < 130.0;
             let b = Rect::from_center_size(
                 if compact { rect.center() } else { rect.center() + vec2(0.0, rect.height() * 0.24) },
-                vec2(if compact { 84.0 } else { 142.0 }, if compact { 26.0 } else { 34.0 }),
+                vec2(if compact { 82.0 } else { 142.0 }, if compact { 28.0 } else { 36.0 }),
             );
-            p.rect_filled(b, 10.0, Color32::from_black_alpha(if resp.hovered() { 225 } else { 175 }));
-            p.rect_stroke(b, 10.0, Stroke::new(1.0_f32, rgba(255, 255, 255, if resp.hovered() { 70 } else { 28 })));
+            let pill_fill = if resp.hovered() {
+                t.accent.gamma_multiply(0.95)
+            } else {
+                Color32::from_rgba_unmultiplied(18, 19, 24, 210)
+            };
+            p.rect_filled(b, 18.0, pill_fill);
+            p.rect_stroke(b, 18.0, Stroke::new(1.0_f32, rgba(255, 255, 255, if resp.hovered() { 45 } else { 28 })));
             p.text(
                 b.center(),
                 Align2::CENTER_CENTER,
@@ -930,7 +940,9 @@ impl RustCord {
                 hp.hline(hdr.x_range(), hdr.bottom() - 0.5, Stroke::new(1.0_f32, t.border_subtle));
                 let stage_body = stage.with_min_y(hdr.bottom()).shrink2(vec2(12.0, 4.0));
                 let tiles_area = self.watching_stage(ui, &t, stage_body);
-                self.call_tiles(ui, &t, tiles_area, channel, None, false);
+                if tiles_area.height() > 1.0 && tiles_area.width() > 1.0 {
+                    self.call_tiles(ui, &t, tiles_area, channel, None, false);
+                }
             } else {
                 self.call_tiles(ui, &t, stage.shrink2(vec2(12.0, 8.0)), channel, None, false);
             }

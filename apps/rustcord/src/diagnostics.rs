@@ -998,6 +998,8 @@ pub mod resource_log {
             || r.contains("llvmpipe")
             || r.contains("softpipe")
             || r.contains("swiftshader")
+            || r.contains("warp")
+            || v.contains("(cpu)")
             || (v.contains("microsoft") && r.contains("gdi"))
     }
 
@@ -1050,7 +1052,7 @@ pub mod resource_log {
         let sw_note = if gpu.software { " [SOFTWARE RENDERER DETECTED!]" } else { "" };
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let header = format!(
-            "=== RustCord {} resource log started at {ts} | pid={} cores={} | GL vendor=\"{}\" renderer=\"{}\" version=\"{}\"{} ===",
+            "=== RustCord {} resource log started at {ts} | pid={} cores={} | GPU backend=\"{}\" renderer=\"{}\" version=\"{}\"{} ===",
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             cores,

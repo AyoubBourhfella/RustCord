@@ -25,10 +25,10 @@ cpu_seconds() {
     ps -o time= -p "$1" | awk -F: '{ s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; print s }'
 }
 
-# start <name> [flag]: run RustCord for 30 seconds (its OpenGL renderer goes to
+# start <name> [flag]: run RustCord for 30 seconds (its GPU renderer goes to
 # the log), measure the last 10, then screenshot and stop it.
 start() {
-    RUST_LOG="info,rustcord=debug,egui_glow::painter=debug" /Applications/RustCord.app/Contents/MacOS/rustcord ${2:-} >"$out/$1.log" 2>&1 &
+    RUST_LOG="info,rustcord=debug,egui_wgpu=debug" /Applications/RustCord.app/Contents/MacOS/rustcord ${2:-} >"$out/$1.log" 2>&1 &
     pid=$!
     sleep 20
     before=$(cpu_seconds "$pid")

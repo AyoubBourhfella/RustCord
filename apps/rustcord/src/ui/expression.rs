@@ -55,8 +55,9 @@ const GLYPH_STAR_FILLED: &str = "\u{E735}";
 const GOLD: Color32 = Color32::from_rgb(0xf0, 0xb2, 0x32);
 const FREQUENT_STICKERS: usize = 16;
 const FRECENCY_PATH: &str = "/users/@me/settings-proto/2";
-/// GIF categories (Discord's own picker asks for MP4 clips).
-const GIF_CATEGORIES_PATH: &str = "/gifs/trending?provider=tenor&locale=en-US&media_format=mp4";
+/// GIF categories (Discord's own picker asks for MP4 clips; Klipy replaced Tenor).
+const GIF_CATEGORIES_PATH: &str = "/gifs/trending?provider=klipy&locale=en-US&media_format=mp4";
+const GIF_CATEGORIES_FALLBACK: &str = "/gifs/trending?locale=en-US&media_format=mp4";
 
 fn strong(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(BOLD.into()))
@@ -560,7 +561,7 @@ const MAX_POSTER: u32 = 256;
 
 /// The first frame of a GIF or MP4 file, small: tile backgrounds and
 /// favourites without decoding whole clips.
-fn poster(src: &str) -> String {
+pub(crate) fn poster(src: &str) -> String {
     format!("{src}{POSTER}")
 }
 
@@ -578,7 +579,7 @@ struct Posters {
 
 static POSTERS: OnceLock<()> = OnceLock::new();
 
-fn install_posters(ctx: &egui::Context) {
+pub(crate) fn install_posters(ctx: &egui::Context) {
     if POSTERS.set(()).is_err() {
         return;
     }
@@ -1231,16 +1232,23 @@ impl RustCord {
             self.api_get_once("expr:gifcats", GIF_CATEGORIES_PATH);
         }
         let frecency_busy = self.api_busy("expr:frecency");
-        let cats: Vec<(String, String)> = match self.api_result("expr:gifcats") {
-            Some(Ok(v)) => v["categories"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| Some((c["name"].as_str()?.to_string(), c["src"].as_str()?.to_string())))
-                .filter(|(n, s)| !n.is_empty() && !s.is_empty())
-                .collect(),
-            _ => Vec::new(),
+        let parse_cats = |res: Option<&Result<serde_json::Value, String>>| -> Vec<(String, String)> {
+            match res {
+                Some(Ok(v)) => v["categories"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| Some((c["name"].as_str()?.to_string(), c["src"].as_str()?.to_string())))
+                    .filter(|(n, s)| !n.is_empty() && !s.is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            }
         };
+        let mut cats = parse_cats(self.api_result("expr:gifcats"));
+        if cats.is_empty() && !self.demo && self.api_result("expr:gifcats").is_some() {
+            self.api_get_once("expr:gifcats:fallback", GIF_CATEGORIES_FALLBACK);
+            cats = parse_cats(self.api_result("expr:gifcats:fallback"));
+        }
         // (A real still, or the clip's first frame: never the whole animation.)
         let trending_bg = self.gif_trending.as_ref().and_then(|l| l.first()).map(|g| {
             let tile = Tile::from_gif(g);
@@ -1276,7 +1284,7 @@ impl RustCord {
             if page == GifPage::Favourites {
                 search_field(&mut sui, t, &mut p.favourites_search, "Search Favourites", "gif_favourites", focus);
             } else {
-                let (_, changed) = search_field(&mut sui, t, &mut g.search, "Search Tenor", "gifs", focus);
+                let (_, changed) = search_field(&mut sui, t, &mut g.search, "Search GIFs", "gifs", focus);
                 if changed {
                     g.edited = Some(Instant::now());
                 }

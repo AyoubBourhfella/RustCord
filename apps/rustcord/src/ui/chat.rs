@@ -982,7 +982,7 @@ impl RustCord {
             TopBottomPanel::top("dm_call_area")
                 .show_separator_line(false)
                 .exact_height(height)
-                .frame(Frame::none().fill(Color32::BLACK))
+                .frame(Frame::none().fill(Color32::from_rgb(13, 14, 18)))
                 .show_inside(ui, |ui| self.dm_call_panel(ui, ch));
         }
 
@@ -2249,7 +2249,7 @@ impl RustCord {
                     base.clone()
                 } else if is_gif {
                     // The original file, so it plays.
-                    super::anim(&a.url)
+                    super::anim_gif(&a.url)
                 } else {
                     // Ask Discord's media proxy for a right-sized copy.
                     let sep = if base.contains('?') { '&' } else { '?' };

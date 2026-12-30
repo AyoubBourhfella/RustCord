@@ -1303,16 +1303,25 @@ impl Embed {
     /// An actual GIF file among the embed's media, if there is one.
     pub fn gif_url(&self) -> Option<String> {
         [self.image.as_ref(), self.thumbnail.as_ref()].into_iter().flatten().find_map(|m| {
-            let path = m.url.split(['?', '#']).next().unwrap_or(&m.url);
+            let path = m.url.split(['?', '#']).next().unwrap_or(&m.url).to_ascii_lowercase();
             path.ends_with(".gif").then(|| m.proxy_url.clone().unwrap_or_else(|| m.url.clone()))
         })
     }
 
     /// The clip of a GIF embed (`gifv` is an MP4 that Discord loops),
     /// through Discord's media proxy like the official client.
+    /// Prefers an MP4 `url` over a `.webm` `proxy_url` so Windows Media
+    /// Foundation can decode it natively without optional WebM extensions.
     pub fn video_url(&self) -> Option<String> {
         let v = self.video.as_ref()?;
-        Some(v.proxy_url.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| v.url.clone()))
+        let ext_is = |s: &str, ext: &str| s.split(['?', '#']).next().unwrap_or(s).to_ascii_lowercase().ends_with(ext);
+        if let Some(proxy) = v.proxy_url.as_deref().filter(|u| !u.is_empty()) {
+            if ext_is(proxy, ".webm") && ext_is(&v.url, ".mp4") {
+                return Some(v.url.clone());
+            }
+            return Some(proxy.to_string());
+        }
+        Some(v.url.clone())
     }
 }
 
@@ -1746,5 +1755,40 @@ mod activity_tests {
         assert_eq!(a.asset_url("123").as_deref(), Some("https://cdn.discordapp.com/app-assets/7/123.png?size=160"));
         assert_eq!(a.asset_url("https://ip-logger.example/pixel.png"), None);
         assert_eq!(a.asset_url("http://ip-logger.example/pixel.png"), None);
+    }
+
+    #[test]
+    fn embed_gif_and_video_urls_prefer_mp4_and_ignore_case() {
+        let e = Embed {
+            thumbnail: Some(EmbedMedia {
+                url: "https://example.com/cat.GIF?size=200".into(),
+                proxy_url: None,
+                width: Some(200),
+                height: Some(200),
+                placeholder: None,
+            }),
+            video: Some(EmbedMedia {
+                url: "https://media.klipy.com/cat.mp4".into(),
+                proxy_url: Some("https://images-ext-1.discordapp.net/external/abc/cat.webm".into()),
+                width: Some(200),
+                height: Some(200),
+                placeholder: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(e.gif_url().as_deref(), Some("https://example.com/cat.GIF?size=200"));
+        assert_eq!(e.video_url().as_deref(), Some("https://media.klipy.com/cat.mp4"));
+
+        let e_mp4_proxy = Embed {
+            video: Some(EmbedMedia {
+                url: "https://media.klipy.com/cat.mp4".into(),
+                proxy_url: Some("https://images-ext-1.discordapp.net/external/abc/cat.mp4".into()),
+                width: Some(200),
+                height: Some(200),
+                placeholder: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(e_mp4_proxy.video_url().as_deref(), Some("https://images-ext-1.discordapp.net/external/abc/cat.mp4"));
     }
 }
